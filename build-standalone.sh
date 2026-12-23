@@ -358,6 +358,12 @@ func runAll() {
     pm.savePreferences(disabled)
     expect(pm.loadPreferences().appAllowlistEnabled == false, "Allowlist disabled toggle persists")
 
+    var hiddenMenu = UserPreferences()
+    expect(hiddenMenu.showMenuBarIcon == true, "Menu bar icon visible by default")
+    hiddenMenu.showMenuBarIcon = false
+    pm.savePreferences(hiddenMenu)
+    expect(pm.loadPreferences().showMenuBarIcon == false, "Hidden menu bar icon preference persists")
+
     print("3. MultitouchManager NSWorkspace notification switching & safe release")
     let device = MockDevice()
     let monitor = MockAppMonitor(finder)

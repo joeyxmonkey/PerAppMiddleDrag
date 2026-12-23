@@ -68,6 +68,7 @@ cd PerAppMiddleDrag
 2. Open **Application Allowlist**.
 3. Choose **Add Running App…** or **Add Application…** to permit apps for three-finger middle-click and middle-drag.
 4. Outside permitted apps, all native macOS trackpad gestures (three-finger Mission Control, desktop switching, etc.) work identically to before.
+5. Want a completely clean menu bar? Click **Hide Menu Bar Icon** — the choice persists across launches. Press **⌘⇧M** (configurable under **Advanced**) or reopen the app from Spotlight to bring it back.
 
 ## Uninstall
 

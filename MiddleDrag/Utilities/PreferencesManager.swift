@@ -46,6 +46,8 @@ public final class PreferencesManager: @unchecked Sendable {
         // Per-application allowlist keys
         static let appAllowlistEnabled = "appAllowlistEnabled"
         static let allowedApplicationsData = "allowedApplicationsData"
+        // Menu bar visibility key
+        static let showMenuBarIcon = "showMenuBarIcon"
     }
 
     /// Production initializer using UserDefaults.standard
@@ -97,6 +99,8 @@ public final class PreferencesManager: @unchecked Sendable {
             Keys.menuBarHotKeyModifiers: UInt32(cmdKey) | UInt32(shiftKey),
             // Per-application allowlist defaults (enabled with empty list until user adds apps)
             Keys.appAllowlistEnabled: true,
+            // Menu bar icon visibility default
+            Keys.showMenuBarIcon: true,
             
         ])
     }
@@ -148,6 +152,7 @@ public final class PreferencesManager: @unchecked Sendable {
         } else {
             prefs.allowedApplications = AllowedApplication.defaultAllowedApplications
         }
+        prefs.showMenuBarIcon = userDefaults.bool(forKey: Keys.showMenuBarIcon)
 
         return prefs
     }
@@ -191,6 +196,8 @@ public final class PreferencesManager: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(preferences.allowedApplications) {
             userDefaults.set(data, forKey: Keys.allowedApplicationsData)
         }
+        // Menu bar icon visibility
+        userDefaults.set(preferences.showMenuBarIcon, forKey: Keys.showMenuBarIcon)
     }
 
     // MARK: - Gesture Configuration Prompt Tracking

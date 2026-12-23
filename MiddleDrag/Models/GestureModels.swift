@@ -446,6 +446,9 @@ public struct UserPreferences: Codable, Sendable {
     // Per-application allowlist (starts empty so native gestures stay untouched until user adds apps)
     public var appAllowlistEnabled: Bool = true
     public var allowedApplications: [AllowedApplication] = AllowedApplication.defaultAllowedApplications
+
+    // Menu bar visibility (persisted across launches; restore via global hotkey or reopening app)
+    public var showMenuBarIcon: Bool = true
     
     // Hotkey bindings
     public var toggleHotKey: HotKeyBinding = HotKeyBinding(

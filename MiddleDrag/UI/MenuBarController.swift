@@ -92,6 +92,11 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         buildMenu()
+
+        // Respect saved menu bar visibility across launches (keep visible if Accessibility isn't granted yet)
+        let shouldShow = preferences.showMenuBarIcon || !AXIsProcessTrusted()
+        isMenuBarVisible = shouldShow
+        statusItem.isVisible = shouldShow
     }
 
     func updateStatusIcon(enabled: Bool) {
@@ -171,7 +176,12 @@ public class MenuBarController: NSObject, NSMenuDelegate {
 
         // Actions
         menu.addItem(createMenuItem(title: "Quick Setup", action: #selector(showQuickSetup)))
-        menu.addItem(createMenuItem(title: "Hide Menu Bar Icon (⌘⇧M or Spotlight to restore)", action: #selector(hideMenuBarIcon)))
+        menu.addItem(
+            createMenuItem(
+                title: "Hide Menu Bar Icon (\(preferences.menuBarHotKey.displayString) or Spotlight to restore)",
+                action: #selector(hideMenuBarIcon)
+            )
+        )
         menu.addItem(createMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
 
         statusItem.menu = menu
@@ -1117,7 +1127,9 @@ public class MenuBarController: NSObject, NSMenuDelegate {
 
     private func setMenuBarVisible(_ visible: Bool) {
         isMenuBarVisible = visible
+        preferences.showMenuBarIcon = visible
         statusItem.isVisible = visible
+        NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
 
         if visible {
             // Rebuild menu and update icon to reflect current state
