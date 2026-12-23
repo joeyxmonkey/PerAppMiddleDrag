@@ -1,0 +1,139 @@
+# Reusable workflow for version detection and bumping
+name: Get Version
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version number (e.g., 1.0.0) - optional
+        required: false
+        type: string
+      notes:
+        description: Version notes - optional
+        required: false
+        type: string
+    outputs:
+      version:
+        description: The resolved version number
+        value: ${{ jobs.resolve.outputs.version }}
+      new-sha:
+        description: The commit SHA after any version bump
+        value: ${{ jobs.resolve.outputs.new-sha }}
+      kill-pipeline:
+        description: Whether to kill the pipeline (true/false)
+        value: ${{ jobs.resolve.outputs.kill-pipeline }}
+      
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    name: Resolve Version
+    runs-on: macos-latest
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
+      new-sha: ${{ steps.bump.outputs.NEW_SHA }}
+      kill-pipeline: ${{ steps.bump.outputs.kill-pipeline }}
+
+    steps:
+      - name: Generate App Token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.RELEASER_APP_ID }}
+          private-key: ${{ secrets.RELEASER_APP_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Setup Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Determine Version
+        id: determine
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          elif [ "${{ github.event_name }}" == "push" ]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            # workflow_dispatch without version input - use latest tag
+            VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+            if [ -z "$VERSION" ]; then
+              echo "Error: No version input provided and no existing tags found."
+              exit 1
+            fi
+            VERSION="${VERSION#v}"
+            echo "Using version from latest tag: $VERSION"
+          fi
+          echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Bump Version if Needed
+        id: bump
+        run: |
+          VERSION="${{ steps.determine.outputs.VERSION }}"
+          PROJECT_VERSION=$(sed -nE 's/.*MARKETING_VERSION = ([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?);.*/\1/p' MiddleDrag.xcodeproj/project.pbxproj | head -n 1)
+
+          if [ "$VERSION" != "$PROJECT_VERSION" ]; then
+            echo "Version mismatch ($PROJECT_VERSION vs $VERSION). Bumping on releases branch..."
+            echo "kill-pipeline=true" >> $GITHUB_OUTPUT
+
+            # Create a detached release commit based on current main content
+            git checkout --detach HEAD
+
+            # Bump version inline (replaces bump-version.sh for CI)
+            sed -i '' -E "s/MARKETING_VERSION = [0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?/MARKETING_VERSION = $VERSION/g" \
+              MiddleDrag.xcodeproj/project.pbxproj
+
+            COUNT=$(grep -c "MARKETING_VERSION = $VERSION" MiddleDrag.xcodeproj/project.pbxproj || echo "0")
+            if [ "$COUNT" -ne 2 ]; then
+              echo "Error: Expected exactly 2 MARKETING_VERSION updates, found $COUNT"
+              exit 1
+            fi
+
+            git add MiddleDrag.xcodeproj/project.pbxproj
+            git commit -m "Release v$VERSION"
+
+            NEW_SHA=$(git rev-parse HEAD)
+
+            # Point the releases branch at this commit
+            git branch -f releases HEAD
+            git push origin releases --force
+
+            # Re-create the tag to point to the release commit
+            NOTES="${{ inputs.notes }}"
+            TAG_MSG=$(git tag -l --format='%(contents)' "v$VERSION" 2>/dev/null || echo "")
+            if [ -n "$NOTES" ]; then
+              TAG_MSG="$NOTES"
+            elif [ -z "$TAG_MSG" ]; then
+              TAG_MSG="Release v$VERSION"
+            fi
+            git tag -f -a "v$VERSION" -m "$TAG_MSG"
+            git push origin "v$VERSION" --force
+
+            echo "NEW_SHA=$NEW_SHA" >> $GITHUB_OUTPUT
+            echo "✓ Release commit created on 'releases' branch (main untouched)"
+          else
+            echo "Version matches. Proceeding..."
+            echo "NEW_SHA=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+            echo "kill-pipeline=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Output Final Version
+        id: version
+        run: |
+          VERSION="${{ steps.determine.outputs.VERSION }}"
+          echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+          echo "Using version: ${VERSION}"
+
+      - name: Kill Pipeline if No Bump
+        id: kill-check
+        if: steps.bump.outputs.kill-pipeline == 'true'
+        run: |
+          echo "Pipeline will be killed due to version bump"

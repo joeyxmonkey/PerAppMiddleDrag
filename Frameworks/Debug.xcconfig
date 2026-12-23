@@ -1,0 +1,9 @@
+//
+//  Debug.xcconfig
+//  MiddleDrag
+//
+//
+
+#include? "Secrets.xcconfig"
+
+EXCLUDED_ARCHS = arm64e
