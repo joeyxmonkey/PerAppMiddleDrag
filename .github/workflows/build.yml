@@ -1,0 +1,23 @@
+name: Build & Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run standalone verification suite
+        run: ./build-standalone.sh --test
+
+      - name: Build Release arm64 app bundle
+        run: ./build-standalone.sh
