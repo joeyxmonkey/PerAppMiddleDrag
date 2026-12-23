@@ -4,7 +4,7 @@
 
 Leave your native macOS trackpad gestures—especially three-finger Mission Control and desktop switching—completely untouched everywhere except the apps you explicitly allowlist.
 
-> Derived from the MIT-licensed [MiddleDrag](https://github.com/NullPointerDepressiveDisorder/MiddleDrag) by NullPointerDepressiveDisorder. Renamed to avoid confusion with the upstream **MiddleDrag™** trademark.
+> Derived from the MIT-licensed [MiddleDrag](https://github.com/NullPointerDepressiveDisorder/MiddleDrag) by NullPointerDepressiveDisorder.
 
 ## Features
 
