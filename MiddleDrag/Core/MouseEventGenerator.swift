@@ -17,6 +17,23 @@ final class MouseEventGenerator: @unchecked Sendable {
 
     /// Minimum movement threshold in pixels to prevent jitter
     var minimumMovementThreshold: CGFloat = 0.5
+
+    /// When true, the visible mouse cursor stays locked at the drag starting point
+    /// while middle-drag deltas are sent (configured per allowed app).
+    var lockCursorDuringDrag: Bool {
+        get { stateLock.withLock { _lockCursorDuringDrag } }
+        set { stateLock.withLock { _lockCursorDuringDrag = newValue } }
+    }
+    private var _lockCursorDuringDrag = false
+    private var _activeDragLocksCursor = false
+    internal var dragAnchorPosition: CGPoint = .zero
+    private var pendingLockedDeltaX: CGFloat = 0
+    private var pendingLockedDeltaY: CGFloat = 0
+
+    /// Exposed for unit testing: whether the active drag session is locking the cursor.
+    internal var isActiveDragLockingCursor: Bool {
+        stateLock.withLock { _isMiddleMouseDown && _activeDragLocksCursor }
+    }
     
     /// Timeout in seconds for stuck drag detection (no activity = stuck)
     /// After this many seconds without updateDrag calls, the drag is auto-released
@@ -137,9 +154,12 @@ final class MouseEventGenerator: @unchecked Sendable {
         // Reset smoothing state
         previousDeltaX = 0
         previousDeltaY = 0
-        
-        // Seed accumulated drag position from actual cursor
+        pendingLockedDeltaX = 0
+        pendingLockedDeltaY = 0
+
+        // Seed accumulated drag position and anchor from actual cursor
         lastDragPosition = quartzPos
+        dragAnchorPosition = quartzPos
         
         // Disassociate mouse from cursor so the window server won't fight with our
         // position field. The cursor freezes; we warp it ourselves each frame.
@@ -174,6 +194,7 @@ final class MouseEventGenerator: @unchecked Sendable {
         // to prevent race with forceReleaseDrag() on watchdogQueue
         stateLock.withLock {
             _isMiddleMouseDown = true
+            _activeDragLocksCursor = _lockCursorDuringDrag
             _dragGeneration &+= 1
         }
         sendMiddleMouseDown(at: quartzPos)
@@ -191,7 +212,7 @@ final class MouseEventGenerator: @unchecked Sendable {
     ///   - deltaY: Vertical movement delta (in pixels)
     func updateDrag(deltaX: CGFloat, deltaY: CGFloat) {
         guard isMiddleMouseDown else { return }
-        
+
         activityLock.lock()
         lastActivityTime = CACurrentMediaTime()
         activityLock.unlock()
@@ -208,28 +229,37 @@ final class MouseEventGenerator: @unchecked Sendable {
         previousDeltaX = smoothedDeltaX
         previousDeltaY = smoothedDeltaY
 
-        let horizontalMagnitude = abs(smoothedDeltaX)
-        let verticalMagnitude = abs(smoothedDeltaY)
-        if horizontalMagnitude < 0.001 && verticalMagnitude < minimumMovementThreshold {
+        // Accumulate sub-pixel fractional movement in BOTH locked and unlocked modes
+        // so slow, controlled drags glide smoothly instead of truncating to 0 or stair-stepping.
+        let totalX = pendingLockedDeltaX + smoothedDeltaX
+        let totalY = pendingLockedDeltaY + smoothedDeltaY
+        let roundedX = totalX.rounded()
+        let roundedY = totalY.rounded()
+        pendingLockedDeltaX = totalX - roundedX
+        pendingLockedDeltaY = totalY - roundedY
+
+        let emitDeltaX = Int64(roundedX)
+        let emitDeltaY = Int64(roundedY)
+        if emitDeltaX == 0 && emitDeltaY == 0 {
             return
         }
 
-        // Advance accumulated position by smoothed deltas
+        let lockCursor = stateLock.withLock { _activeDragLocksCursor }
+
+        // Always advance the synthetic event's cursor position (clamped to display bounds)
+        // AND emit integer deltas so both absolute-position apps (e.g., CAD / strategy maps)
+        // and relative-delta apps (e.g., 3D viewports / games) pan and orbit smoothly.
+        // When lockCursor is true, we skip CGWarpMouseCursorPosition(targetPos) while the
+        // cursor is disassociated, keeping the visible pointer locked at dragAnchorPosition.
         var targetPos = CGPoint(
-            x: lastDragPosition.x + smoothedDeltaX,
-            y: lastDragPosition.y + smoothedDeltaY
+            x: lastDragPosition.x + roundedX,
+            y: lastDragPosition.y + roundedY
         )
-        
-        // Clamp to global display bounds to prevent the accumulated position from drifting
-        // off-screen. Without this, dragging past a screen edge creates a dead zone
-        // when reversing direction (the position must travel back the full overshoot
-        // before the cursor visibly moves). CGWarpMouseCursorPosition does not clamp.
         let globalBounds = Self.globalDisplayBounds
         targetPos.x = max(globalBounds.minX, min(targetPos.x, globalBounds.maxX - 1))
         targetPos.y = max(globalBounds.minY, min(targetPos.y, globalBounds.maxY - 1))
-        
         lastDragPosition = targetPos
-        
+
         guard shouldPostEvents else { return }
         guard
             let event = CGEvent(
@@ -240,44 +270,73 @@ final class MouseEventGenerator: @unchecked Sendable {
             )
         else { return }
 
-        // mouseEventDeltaX/Y are effectively integral in Quartz event storage.
-        // Writing via setDoubleValueField does not preserve fractional precision, so
-        // emit rounded integer deltas explicitly (better than implicit truncation).
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(smoothedDeltaX.rounded()))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(smoothedDeltaY.rounded()))
-        
+        event.setIntegerValueField(.mouseEventDeltaX, value: emitDeltaX)
+        event.setIntegerValueField(.mouseEventDeltaY, value: emitDeltaY)
         event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         event.setIntegerValueField(.eventSourceUserData, value: magicUserData)
-        event.flags = []
+        event.flags = currentModifierFlags()
         event.post(tap: .cghidEventTap)
-        
-        // Warp the visible cursor to match the accumulated position.
-        // The cursor is frozen (disassociated) so the event's position field
-        // won't move it — we must warp explicitly.
-        CGWarpMouseCursorPosition(targetPos)
+
+        if !lockCursor {
+            // Warp the visible cursor to match the accumulated position.
+            // The cursor is frozen (disassociated) so the event's position field
+            // won't move it — we must warp explicitly.
+            CGWarpMouseCursorPosition(targetPos)
+        }
     }
     func endDrag() {
         guard isMiddleMouseDown else { return }
-        
+
         // Stop watchdog since drag is ending normally
         stopWatchdog()
-        
-        // CRITICAL: Re-associate cursor and clear drag state atomically.
-        // Today endDrag() is called on gestureQueue, but matching the atomic teardown
-        // used by cancel/force paths prevents future callers from introducing races
-        // where stale reassociation can desync cursor association from drag state.
-        stateLock.withLock {
-            reassociateCursor()
+
+        // Capture session state and clear drag flag atomically.
+        // Post MIDDLE_UP synchronously (same queue as updateDrag) so drag and up
+        // events can never arrive out of order.
+        let (wasLocked, anchorPos, finalDragPos, generation): (Bool, CGPoint, CGPoint, UInt64) = stateLock.withLock {
+            let locked = _activeDragLocksCursor
+            let anchor = dragAnchorPosition
+            let finalPos = lastDragPosition
             _isMiddleMouseDown = false
+            _activeDragLocksCursor = false
+            _dragGeneration &+= 1
+            if !locked {
+                reassociateCursor()
+            }
+            return (locked, anchor, finalPos, _dragGeneration)
         }
 
-        eventQueue.async { [weak self] in
-            guard let self = self else { return }
+        previousDeltaX = 0
+        previousDeltaY = 0
+        pendingLockedDeltaX = 0
+        pendingLockedDeltaY = 0
 
-            self.previousDeltaX = 0
-            self.previousDeltaY = 0
-            let currentPos = self.currentMouseLocationQuartz
-            self.sendMiddleMouseUp(at: currentPos)
+        if wasLocked {
+            // 1. End the drag at finalDragPos so absolute-position apps don't jump back
+            sendMiddleMouseUp(at: finalDragPos)
+            // 2. Snap cursor back to the anchor while still disassociated, then re-associate
+            if shouldPostEvents {
+                CGWarpMouseCursorPosition(anchorPos)
+            }
+            stateLock.withLock {
+                if _dragGeneration == generation {
+                    reassociateCursor()
+                }
+            }
+            // 3. Guard against any in-flight HID drag event draining right after lift
+            if shouldPostEvents {
+                eventQueue.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                    guard let self = self else { return }
+                    let stillSameSession = self.stateLock.withLock {
+                        !self._isMiddleMouseDown && self._dragGeneration == generation
+                    }
+                    guard stillSameSession else { return }
+                    CGWarpMouseCursorPosition(anchorPos)
+                }
+            }
+        } else {
+            let currentPos = currentMouseLocationQuartz
+            sendMiddleMouseUp(at: currentPos)
         }
     }
 
@@ -364,20 +423,56 @@ final class MouseEventGenerator: @unchecked Sendable {
         // If reassociateCursor() runs outside stateLock, a concurrent startDrag()
         // can disassociate for a new drag and then be overwritten by a stale
         // reassociation, leaving cursor association out of sync with drag state.
-        stateLock.withLock {
-            reassociateCursor()
+        let (wasLocked, anchorPos, finalDragPos, generation): (Bool, CGPoint, CGPoint, UInt64) = stateLock.withLock {
+            let locked = _activeDragLocksCursor
+            let anchor = dragAnchorPosition
+            let finalPos = lastDragPosition
             _isMiddleMouseDown = false
+            _activeDragLocksCursor = false
+            _dragGeneration &+= 1
+            if !locked {
+                reassociateCursor()
+            }
+            return (locked, anchor, finalPos, _dragGeneration)
         }
 
-        // Asynchronously send the mouse up event and clean up state
-        // The cleanup will happen on the event queue, ensuring proper sequencing
-        // with other operations like performClick()
-        eventQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.previousDeltaX = 0
-            self.previousDeltaY = 0
-            let currentPos = self.currentMouseLocationQuartz
-            self.sendMiddleMouseUp(at: currentPos)
+        if wasLocked {
+            previousDeltaX = 0
+            previousDeltaY = 0
+            pendingLockedDeltaX = 0
+            pendingLockedDeltaY = 0
+            sendMiddleMouseUp(at: finalDragPos)
+            if shouldPostEvents {
+                CGWarpMouseCursorPosition(anchorPos)
+            }
+            stateLock.withLock {
+                if _dragGeneration == generation {
+                    reassociateCursor()
+                }
+            }
+            if shouldPostEvents {
+                eventQueue.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                    guard let self = self else { return }
+                    let stillSameSession = self.stateLock.withLock {
+                        !self._isMiddleMouseDown && self._dragGeneration == generation
+                    }
+                    guard stillSameSession else { return }
+                    CGWarpMouseCursorPosition(anchorPos)
+                }
+            }
+        } else {
+            // Asynchronously send the mouse up event and clean up state
+            // The cleanup will happen on the event queue, ensuring proper sequencing
+            // with other operations like performClick()
+            eventQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.previousDeltaX = 0
+                self.previousDeltaY = 0
+                self.pendingLockedDeltaX = 0
+                self.pendingLockedDeltaY = 0
+                let currentPos = self.currentMouseLocationQuartz
+                self.sendMiddleMouseUp(at: currentPos)
+            }
         }
     }
 
@@ -386,23 +481,40 @@ final class MouseEventGenerator: @unchecked Sendable {
     /// - Returns: `true` if a held drag was released, `false` otherwise.
     @discardableResult
     func releaseDragSynchronously() -> Bool {
-        let releasedGeneration: UInt64? = stateLock.withLock {
+        let released: (UInt64, Bool, CGPoint, CGPoint)? = stateLock.withLock {
             guard _isMiddleMouseDown else { return nil }
-            reassociateCursor()
+            let locked = _activeDragLocksCursor
+            let anchor = dragAnchorPosition
+            let finalPos = lastDragPosition
             _isMiddleMouseDown = false
+            _activeDragLocksCursor = false
             _dragGeneration &+= 1
-            return _dragGeneration
+            if !locked {
+                reassociateCursor()
+            }
+            return (_dragGeneration, locked, anchor, finalPos)
         }
 
-        guard let releasedGeneration else {
+        guard let (releasedGeneration, wasLocked, anchorPos, finalDragPos) = released else {
             return false
         }
 
         stopWatchdog()
 
         // Send MIDDLE_UP immediately so the outgoing application never sees a stuck button
-        let currentPos = currentMouseLocationQuartz
-        sendMiddleMouseUp(at: currentPos)
+        let releasePos = wasLocked ? finalDragPos : currentMouseLocationQuartz
+        sendMiddleMouseUp(at: releasePos)
+
+        if wasLocked {
+            if shouldPostEvents {
+                CGWarpMouseCursorPosition(anchorPos)
+            }
+            stateLock.withLock {
+                if _dragGeneration == releasedGeneration {
+                    reassociateCursor()
+                }
+            }
+        }
 
         // Reset smoothing state on eventQueue without touching a newer drag session
         eventQueue.async { [weak self] in
@@ -411,6 +523,8 @@ final class MouseEventGenerator: @unchecked Sendable {
             guard currentGen == releasedGeneration else { return }
             self.previousDeltaX = 0
             self.previousDeltaY = 0
+            self.pendingLockedDeltaX = 0
+            self.pendingLockedDeltaY = 0
         }
 
         return true
@@ -431,6 +545,7 @@ final class MouseEventGenerator: @unchecked Sendable {
         let currentGeneration: UInt64 = stateLock.withLock {
             reassociateCursor()
             _isMiddleMouseDown = false
+            _activeDragLocksCursor = false
             return _dragGeneration
         }
         
@@ -556,6 +671,11 @@ final class MouseEventGenerator: @unchecked Sendable {
 
     // MARK: - Private Methods
 
+    private func currentModifierFlags() -> CGEventFlags {
+        let mask: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+        return CGEventSource.flagsState(.hidSystemState).intersection(mask)
+    }
+
     private func sendMiddleMouseDown(at location: CGPoint) {
         guard shouldPostEvents else { return }
         guard
@@ -569,7 +689,7 @@ final class MouseEventGenerator: @unchecked Sendable {
 
         event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         event.setIntegerValueField(.eventSourceUserData, value: magicUserData)
-        event.flags = []
+        event.flags = currentModifierFlags()
         event.post(tap: .cghidEventTap)
     }
 
@@ -586,7 +706,7 @@ final class MouseEventGenerator: @unchecked Sendable {
 
         event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         event.setIntegerValueField(.eventSourceUserData, value: magicUserData)
-        event.flags = []
+        event.flags = currentModifierFlags()
         event.post(tap: .cghidEventTap)
     }
     
@@ -695,6 +815,7 @@ final class MouseEventGenerator: @unchecked Sendable {
                 return nil
             }
             _isMiddleMouseDown = false
+            _activeDragLocksCursor = false
             reassociateCursor()
             return _dragGeneration
         }

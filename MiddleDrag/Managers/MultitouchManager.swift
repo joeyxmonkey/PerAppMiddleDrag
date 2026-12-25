@@ -80,6 +80,19 @@ public final class MultitouchManager: @unchecked Sendable {
     /// Whether the CGEventTap is currently enabled
     internal private(set) var isEventTapEnabled = false
 
+    /// Phase-balanced suppression flags for DockControl (30) and swipe Gesture (29) streams.
+    /// Accessed exclusively on the main run loop inside processEvent / resetActiveGestureState.
+    private var isSuppressingDockGesture = false
+    private var isSuppressingSwipeGesture = false
+    private var isSuppressingScrollMomentum = false
+    private static let gestureEventTypeRaw: UInt32 = 29       // kCGEventGesture
+    private static let dockControlEventTypeRaw: UInt32 = 30   // kCGEventDockControl
+    private static let gestureHIDTypeField = CGEventField(rawValue: 110)!
+    private static let gesturePhaseField = CGEventField(rawValue: 132)!
+    private static let gesturePhaseBegan: Int64 = 1
+    private static let gesturePhaseEnded: Int64 = 4
+    private static let gesturePhaseCancelled: Int64 = 8
+
     /// Whether currently in a three-finger gesture (used for event suppression)
     private(set) var isInThreeFingerGesture = false
 
@@ -671,6 +684,8 @@ public final class MultitouchManager: @unchecked Sendable {
         notify: Bool
     ) {
         let allowed = configuration.isApplicationAllowed(app)
+        let shouldLockCursor = configuration.shouldLockCursorDuringDrag(for: app)
+        mouseGenerator.lockCursorDuringDrag = shouldLockCursor
         let (stateChanged, appChanged): (Bool, Bool) = activityStateLock.withLock {
             let oldAllowed = _isForegroundAppAllowed
             let oldApp = _currentForegroundApp
@@ -715,6 +730,9 @@ public final class MultitouchManager: @unchecked Sendable {
         gestureEndTime = 0
         lastForceClickTime = 0
         shouldPassThroughCurrentGesture = false
+        isSuppressingDockGesture = false
+        isSuppressingSwipeGesture = false
+        isSuppressingScrollMomentum = false
     }
 
     private func postForegroundAppChanged() {
@@ -834,10 +852,12 @@ public final class MultitouchManager: @unchecked Sendable {
 
     @discardableResult
     private func setupEventTap() -> Bool {
-        // Build event mask for mouse events to intercept
-        // We ONLY intercept mouse events - NOT gesture events
-        // Intercepting gesture events (even just registering for them) causes
-        // macOS to freeze when doing 4-finger Mission Control swipes
+        // Build event mask for mouse events plus Dock/Gesture events.
+        // Outside permitted apps the entire tap is DISABLED (zero overhead, zero interference).
+        // Inside permitted apps, type 30 (kCGEventDockControl) and swipe subtypes of type 29
+        // are suppressed with balanced phase tracking ONLY for 3-finger gestures so Mission
+        // Control / App Exposé never interrupt 3-finger middle-drag while 2-finger scroll/pinch
+        // and 4-finger Mission Control continue working normally.
         var eventMask: CGEventMask = 0
         eventMask |= (1 << CGEventType.leftMouseDown.rawValue)
         eventMask |= (1 << CGEventType.leftMouseUp.rawValue)
@@ -848,9 +868,10 @@ public final class MultitouchManager: @unchecked Sendable {
         eventMask |= (1 << CGEventType.otherMouseDown.rawValue)
         eventMask |= (1 << CGEventType.otherMouseUp.rawValue)
         eventMask |= (1 << CGEventType.otherMouseDragged.rawValue)
-
-        // NOTE: We intentionally do NOT intercept gesture events (29-32)
-        // Doing so causes Mission Control and other system gestures to freeze
+        eventMask |= (1 << CGEventType.mouseMoved.rawValue)
+        eventMask |= (1 << CGEventType.scrollWheel.rawValue)
+        eventMask |= (1 << Self.gestureEventTypeRaw)
+        eventMask |= (1 << Self.dockControlEventTypeRaw)
 
         let refcon = unsafe Unmanaged.passUnretained(self).toOpaque()
 
@@ -938,6 +959,53 @@ public final class MultitouchManager: @unchecked Sendable {
 
         // Outside permitted applications (or when disabled), leave all events completely untouched
         guard isGesturePipelineActive else {
+            isSuppressingDockGesture = false
+            isSuppressingSwipeGesture = false
+            isSuppressingScrollMomentum = false
+            return unsafe Unmanaged.passUnretained(event)
+        }
+
+        // Suppress system 3-finger Mission Control / App Exposé / Spaces gestures ONLY inside
+        // permitted apps, using phase-balanced tracking so Dock never gets stuck mid-gesture.
+        if type.rawValue == Self.dockControlEventTypeRaw {
+            let phase = event.getIntegerValueField(Self.gesturePhaseField)
+            let isEnding = (phase == Self.gesturePhaseEnded || phase == Self.gesturePhaseCancelled)
+            let isThreeFinger = currentFingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
+
+            if isSuppressingDockGesture {
+                if isEnding { isSuppressingDockGesture = false }
+                return nil
+            }
+
+            if isThreeFinger && currentFingerCount < 4 {
+                if !isEnding {
+                    isSuppressingDockGesture = true
+                    Log.info("Suppressing 3-finger Dock gesture (phase=\(phase)) inside allowed app", category: .gesture)
+                }
+                return nil
+            }
+            return unsafe Unmanaged.passUnretained(event)
+        }
+
+        if type.rawValue == Self.gestureEventTypeRaw {
+            let hidType = event.getIntegerValueField(Self.gestureHIDTypeField)
+            let phase = event.getIntegerValueField(Self.gesturePhaseField)
+            let isEnding = (phase == Self.gesturePhaseEnded || phase == Self.gesturePhaseCancelled)
+            // Only target swipe / Dock-control gesture subtypes (leave magnify/rotate/smart-zoom alone)
+            let isSwipeOrDockSubtype = (hidType == 29 || hidType == 30 || hidType == 31)
+
+            if isSuppressingSwipeGesture && isSwipeOrDockSubtype {
+                if isEnding { isSuppressingSwipeGesture = false }
+                return nil
+            }
+
+            let isThreeFinger = currentFingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
+            if isSwipeOrDockSubtype && isThreeFinger && currentFingerCount < 4 {
+                if !isEnding {
+                    isSuppressingSwipeGesture = true
+                }
+                return nil
+            }
             return unsafe Unmanaged.passUnretained(event)
         }
 
@@ -986,6 +1054,40 @@ public final class MultitouchManager: @unchecked Sendable {
             return unsafe Unmanaged.passUnretained(event)
         }
 
+        // Prevent accidental 2-finger scroll/zoom bursts during 3-finger gestures and the
+        // brief lift transition (when 2 fingers leave the trackpad slightly after the 3rd),
+        // including any momentum scroll tail kicked off during that cooldown.
+        if type == .scrollWheel {
+            let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+            let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+            let inPostGestureCooldown = timeSinceGestureEnd < 0.20 && lastGestureWasActive
+            let threeFingersTouching = currentFingerCount == 3
+
+            if gestureActive || threeFingersTouching || inPostGestureCooldown {
+                isSuppressingScrollMomentum = true
+                return nil
+            }
+            if isSuppressingScrollMomentum {
+                if momentumPhase != 0 {
+                    return nil
+                }
+                // New intentional 2-finger scroll outside the cooldown clears momentum suppression
+                if scrollPhase != 0 || momentumPhase == 0 {
+                    isSuppressingScrollMomentum = false
+                }
+            }
+            return unsafe Unmanaged.passUnretained(event)
+        }
+
+        // Suppress stray mouseMoved events while actively middle-dragging so trackpad
+        // hardware movement never fights synthetic drag events in games/3D viewports.
+        if type == .mouseMoved {
+            if gestureActive || (timeSinceGestureEnd < 0.08 && lastGestureWasActive) {
+                return nil
+            }
+            return unsafe Unmanaged.passUnretained(event)
+        }
+
         // Force click support: convert left clicks to middle clicks when 3+ fingers are on trackpad
         // This works based on raw finger count, not gesture activation state, so force clicks
         // work even when gestures are cancelled (e.g., modifier key not held)
@@ -1022,6 +1124,7 @@ public final class MultitouchManager: @unchecked Sendable {
         gestureRecognizer.configuration = configuration
         mouseGenerator.smoothingFactor = configuration.smoothingFactor
         mouseGenerator.minimumMovementThreshold = CGFloat(configuration.minimumMovementThreshold)
+        mouseGenerator.lockCursorDuringDrag = configuration.shouldLockCursorDuringDrag(for: currentForegroundApp)
     }
 
     /// Thread-safe check if cursor is over desktop (no window underneath)
@@ -1055,18 +1158,32 @@ public final class MultitouchManager: @unchecked Sendable {
 // MARK: - DeviceMonitorDelegate
 
 extension MultitouchManager: DeviceMonitorDelegate {
+    @discardableResult
     func deviceMonitor(
         _ monitor: DeviceMonitor,
         didReceiveTouches touches: UnsafeMutableRawPointer,
         count: Int32,
         timestamp: Double
-    ) {
+    ) -> Bool {
         // Fast-path: outside permitted apps (or when disabled), do zero allocations,
         // zero syscalls, and zero queue dispatches so native trackpad gestures are untouched.
-        guard isGesturePipelineActive else { return }
+        guard isGesturePipelineActive else { return false }
 
-        // Update safe finger count immediately
-        currentFingerCount = Int(count)
+        // Count actively touching fingers (state 3 = touching, 4 = active) synchronously
+        // so both MultitouchSupport consumption and the event tap see exact finger counts
+        // without lifting/lingering (state 5/6/7) contamination.
+        let touchCount = Int(count)
+        var activeFingerCount = 0
+        if touchCount > 0 {
+            let touchArray = unsafe touches.bindMemory(to: MTTouch.self, capacity: touchCount)
+            for i in 0..<touchCount {
+                let state = unsafe touchArray[i].state
+                if state == 3 || state == 4 {
+                    activeFingerCount += 1
+                }
+            }
+        }
+        currentFingerCount = activeFingerCount
 
         // Capture modifier flags before dispatching to gesture queue
         // Note: This callback runs on a framework-managed background thread, not main thread
@@ -1078,7 +1195,6 @@ extension MultitouchManager: DeviceMonitorDelegate {
         // eliminating the use-after-free / double-free risk of manual raw pointer
         // allocation that can occur when rapid sleep/wake cycles cause concurrent
         // restart() calls while async closures are still queued on gestureQueue.
-        let touchCount = Int(count)
         let touchData: Data?
         if touchCount > 0 {
             let byteCount = touchCount * MemoryLayout<MTTouch>.stride
@@ -1104,6 +1220,11 @@ extension MultitouchManager: DeviceMonitorDelegate {
                     modifierFlags: modifierFlags)
             }
         }
+
+        // Ask MultitouchSupport to consume 3-finger frames inside permitted apps to help
+        // suppress conflicting native 3-finger Mission Control / App Exposé / Spaces swipes.
+        // Always return false for 0, 1, 2, and 4+ fingers.
+        return activeFingerCount == 3
     }
 }
 
@@ -1300,15 +1421,18 @@ extension MultitouchManager: GestureRecognizerDelegate {
         // Skip if this gesture is being passed through to system
         guard !shouldPassThroughCurrentGesture else { return }
         guard configuration.middleDragEnabled else { return }
+        // Note: data.frameDelta(from:) ALREADY applies configuration.effectiveSensitivity(for:),
+        // so do NOT multiply by configuration.sensitivity a second time!
         let delta = data.frameDelta(from: configuration)
 
         guard delta.x != 0 || delta.y != 0 else { return }
 
-        let baseScaleFactor: CGFloat = 1600.0 * CGFloat(configuration.sensitivity)
-        // Use symmetric scaling for both axes - previous horizontal restrictions caused
-        // glitchy and restricted movement by reducing horizontal by 65% and capping at 18px
-        let scaledDeltaX = delta.x * baseScaleFactor
-        let scaledDeltaY = -delta.y * baseScaleFactor  // Invert Y for natural movement
+        // Scale to physical MacBook / Magic Trackpad aspect ratio (~1.5:1 width:height)
+        // so horizontal and vertical camera/map motion feel symmetric and controllable.
+        let baseScaleX: CGFloat = 960.0
+        let baseScaleY: CGFloat = 640.0
+        let scaledDeltaX = delta.x * baseScaleX
+        let scaledDeltaY = -delta.y * baseScaleY  // Invert Y for natural movement
 
         mouseGenerator.updateDrag(deltaX: scaledDeltaX, deltaY: scaledDeltaY)
     }

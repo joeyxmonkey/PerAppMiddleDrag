@@ -78,6 +78,9 @@ public struct AllowedApplication: Codable, Equatable, Hashable, Sendable {
     public var displayName: String
     public var bundleIdentifier: String?
     public var executableName: String?
+    /// When true, the visible mouse cursor stays locked at the drag starting point
+    /// while middle-drag deltas are sent (ideal for map panning / 3D cameras).
+    public var lockCursorDuringDrag: Bool
 
     /// Default allowlist for public builds: empty until the user adds apps via the menu bar.
     /// Native macOS trackpad gestures remain untouched in all apps until configured.
@@ -85,14 +88,31 @@ public struct AllowedApplication: Codable, Equatable, Hashable, Sendable {
 
     /// Example preset helper showing how apps with empty CFBundleIdentifier can be matched
     /// by executable name (e.g., many Steam/game bundles).
-    public static func executableMatch(displayName: String, executableName: String) -> AllowedApplication {
-        AllowedApplication(displayName: displayName, bundleIdentifier: nil, executableName: executableName)
+    public static func executableMatch(
+        displayName: String,
+        executableName: String,
+        lockCursorDuringDrag: Bool = false
+    ) -> AllowedApplication {
+        AllowedApplication(
+            displayName: displayName,
+            bundleIdentifier: nil,
+            executableName: executableName,
+            lockCursorDuringDrag: lockCursorDuringDrag
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case displayName
+        case bundleIdentifier
+        case executableName
+        case lockCursorDuringDrag
     }
 
     public init(
         displayName: String,
         bundleIdentifier: String? = nil,
-        executableName: String? = nil
+        executableName: String? = nil,
+        lockCursorDuringDrag: Bool = false
     ) {
         let cleanedBundleID = Self.clean(bundleIdentifier)
         let cleanedExecutable = Self.clean(executableName)
@@ -104,6 +124,21 @@ public struct AllowedApplication: Codable, Equatable, Hashable, Sendable {
         self.displayName = cleanedDisplay
         self.bundleIdentifier = cleanedBundleID
         self.executableName = cleanedExecutable
+        self.lockCursorDuringDrag = lockCursorDuringDrag
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let displayName = try container.decode(String.self, forKey: .displayName)
+        let bundleIdentifier = try container.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        let executableName = try container.decodeIfPresent(String.self, forKey: .executableName)
+        let lockCursorDuringDrag = try container.decodeIfPresent(Bool.self, forKey: .lockCursorDuringDrag) ?? false
+        self.init(
+            displayName: displayName,
+            bundleIdentifier: bundleIdentifier,
+            executableName: executableName,
+            lockCursorDuringDrag: lockCursorDuringDrag
+        )
     }
 
     /// Build an allowlist entry from a running application.
@@ -217,7 +252,7 @@ public struct GestureConfiguration: Sendable {
     // Timing thresholds
     var tapThreshold: Double = 0.15  // 150ms for tap detection
     var maxTapHoldDuration: Double = 0.5  // 500ms max hold for tap (safety check)
-    var moveThreshold: Float = 0.015  // Movement threshold for tap vs drag
+    var moveThreshold: Float = 0.010  // Responsive drag engagement threshold (1% of trackpad)
 
     // Finger requirements
     @available(
@@ -270,12 +305,27 @@ public struct GestureConfiguration: Sendable {
     // UserPreferences enables it by default with an empty allowlist until apps are added.
     var appAllowlistEnabled: Bool = false
     var allowedApplications: [AllowedApplication] = []
+    /// Fallback cursor-lock behavior when allowlist mode is disabled (per-app entries override this).
+    var lockCursorDuringDrag: Bool = false
+
+    /// Returns the matching allowlist entry for the given foreground application, if any.
+    func matchingAllowedApplication(for app: ApplicationIdentity?) -> AllowedApplication? {
+        guard appAllowlistEnabled, let app else { return nil }
+        return allowedApplications.first { $0.matches(app) }
+    }
 
     /// Returns true when the given foreground application is permitted to receive MiddleDrag gestures.
     func isApplicationAllowed(_ app: ApplicationIdentity?) -> Bool {
         guard appAllowlistEnabled else { return true }
-        guard let app else { return false }
-        return allowedApplications.contains { $0.matches(app) }
+        return matchingAllowedApplication(for: app) != nil
+    }
+
+    /// Effective cursor-lock setting for the given foreground application.
+    func shouldLockCursorDuringDrag(for app: ApplicationIdentity?) -> Bool {
+        if appAllowlistEnabled {
+            return matchingAllowedApplication(for: app)?.lockCursorDuringDrag ?? false
+        }
+        return lockCursorDuringDrag
     }
 
     /// Calculate effective sensitivity based on velocity

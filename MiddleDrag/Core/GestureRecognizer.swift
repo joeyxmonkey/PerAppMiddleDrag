@@ -25,6 +25,12 @@ class GestureRecognizer {
 
     // Stability tracking - prevents false gesture ends during brief state transitions
     private var stableFrameCount: Int = 0
+    private var needsCentroidReanchor: Bool = false
+
+    /// Grace frames before ending an active drag when a finger briefly lightens (~45ms at 120Hz).
+    /// Prevents mid-drag disconnects and accidental 2-finger scroll bursts during camera panning.
+    private let dragDropGraceFrames: Int = 5
+    private let tapDropGraceFrames: Int = 2
 
     // Cooldown after 4-finger cancellation
     // Prevents accidental gesture triggers when lifting one finger during Mission Control
@@ -134,9 +140,14 @@ class GestureRecognizer {
         } else if state != .idle {
             // Gesture no longer valid for current finger count
             // (needs 3 to start, or 2+ if allowReliftDuringDrag is on during drag)
-            // Use stable frame count to prevent false ends during brief transitions
+            // Use higher grace tolerance during an active drag so brief 1-finger micro-lifts
+            // don't abruptly drop and restart camera movement.
+            if state == .dragging {
+                needsCentroidReanchor = true
+            }
             stableFrameCount += 1
-            if stableFrameCount >= 2 {
+            let requiredFrames = (state == .dragging) ? dragDropGraceFrames : tapDropGraceFrames
+            if stableFrameCount >= requiredFrames {
                 handleGestureEnd(timestamp: timestamp)
             }
         }
@@ -153,6 +164,7 @@ class GestureRecognizer {
         gestureStartTime = 0
         frameCount = 0
         stableFrameCount = 0
+        needsCentroidReanchor = false
         isInCancellationCooldown = false  // Clear cooldown on reset
     }
 
@@ -163,10 +175,19 @@ class GestureRecognizer {
 
         let centroid = calculateCentroid(fingers: fingers)
 
+        // If we just recovered from a brief finger-count dip during an active drag,
+        // re-anchor the centroid cleanly so the returning finger doesn't cause a camera jump.
+        if needsCentroidReanchor {
+            needsCentroidReanchor = false
+            lastCentroid = centroid
+            lastFingerPositions = fingers
+            return
+        }
+
         // Filter large centroid jumps from finger add/remove (not fast movement)
         if let last = lastCentroid {
             let jump = centroid.distance(to: last)
-            if jump > 0.15 {
+            if jump > 0.10 {
                 lastCentroid = centroid
                 lastFingerPositions = fingers
                 return
@@ -203,9 +224,9 @@ class GestureRecognizer {
                 let deltaY = centroid.y - last.y
 
                 // Filter jumps from finger changes
-                let maxDelta: Float = 0.15
+                let maxDelta: Float = 0.10
                 if abs(deltaX) < maxDelta && abs(deltaY) < maxDelta {
-                    if abs(deltaX) > 0.0001 || abs(deltaY) > 0.0001 {
+                    if abs(deltaX) > 0.00005 || abs(deltaY) > 0.00005 {
                         let gestureData = GestureData(
                             centroid: centroid,
                             velocity: MTPoint(x: 0, y: 0),

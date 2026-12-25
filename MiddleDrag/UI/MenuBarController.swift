@@ -21,6 +21,10 @@ public class MenuBarController: NSObject, NSMenuDelegate {
     private var preferences: UserPreferences
     private(set) var isMenuBarVisible = true
     private weak var runningAppsSubmenu: NSMenu?
+    private weak var sensitivityLabel: NSTextField?
+    private weak var sensitivitySlider: NSSlider?
+    private weak var smoothingLabel: NSTextField?
+    private weak var smoothingSlider: NSSlider?
 
     // Menu item tags for easy reference
     private enum MenuItemTag: Int {
@@ -241,7 +245,8 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         submenu.addItem(headerItem)
 
         for (index, app) in preferences.allowedApplications.enumerated() {
-            let entryTitle = "\(app.displayName) (\(app.identifierSummary))"
+            let lockBadge = app.lockCursorDuringDrag ? " • Cursor Locked" : ""
+            let entryTitle = "\(app.displayName) (\(app.identifierSummary))\(lockBadge)"
             let entryItem = NSMenuItem(title: entryTitle, action: nil, keyEquivalent: "")
             let entrySubmenu = NSMenu()
 
@@ -255,6 +260,18 @@ public class MenuBarController: NSObject, NSMenuDelegate {
                 execItem.isEnabled = false
                 entrySubmenu.addItem(execItem)
             }
+            entrySubmenu.addItem(NSMenuItem.separator())
+
+            let lockCursorItem = NSMenuItem(
+                title: "Lock Cursor During Drag",
+                action: #selector(toggleLockCursorForApplication(_:)),
+                keyEquivalent: ""
+            )
+            lockCursorItem.target = self
+            lockCursorItem.state = app.lockCursorDuringDrag ? .on : .off
+            lockCursorItem.representedObject = index
+            entrySubmenu.addItem(lockCursorItem)
+
             entrySubmenu.addItem(NSMenuItem.separator())
 
             let removeItem = NSMenuItem(
@@ -410,15 +427,70 @@ public class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func createSensitivityMenu() -> NSMenuItem {
-        let item = NSMenuItem(title: "Drag Sensitivity", action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: "Drag Sensitivity & Smoothing", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
 
+        // Interactive Sensitivity Slider
+        let sliderContainer = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 52))
+        let label = NSTextField(labelWithString: formatSensitivityLabel(preferences.dragSensitivity))
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.frame = NSRect(x: 16, y: 29, width: 192, height: 16)
+        sliderContainer.addSubview(label)
+        self.sensitivityLabel = label
+
+        let slider = NSSlider(
+            value: preferences.dragSensitivity,
+            minValue: 0.1,
+            maxValue: 2.0,
+            target: self,
+            action: #selector(sensitivitySliderChanged(_:))
+        )
+        slider.isContinuous = true
+        slider.frame = NSRect(x: 16, y: 6, width: 192, height: 20)
+        sliderContainer.addSubview(slider)
+        self.sensitivitySlider = slider
+
+        let sliderItem = NSMenuItem()
+        sliderItem.view = sliderContainer
+        submenu.addItem(sliderItem)
+
+        // Interactive Smoothing Slider
+        let smoothContainer = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 52))
+        let smoothLabel = NSTextField(labelWithString: formatSmoothingLabel(preferences.smoothingFactor))
+        smoothLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        smoothLabel.frame = NSRect(x: 16, y: 29, width: 192, height: 16)
+        smoothContainer.addSubview(smoothLabel)
+        self.smoothingLabel = smoothLabel
+
+        let smoothSlider = NSSlider(
+            value: preferences.smoothingFactor,
+            minValue: 0.0,
+            maxValue: 0.75,
+            target: self,
+            action: #selector(smoothingSliderChanged(_:))
+        )
+        smoothSlider.isContinuous = true
+        smoothSlider.frame = NSRect(x: 16, y: 6, width: 192, height: 20)
+        smoothContainer.addSubview(smoothSlider)
+        self.smoothingSlider = smoothSlider
+
+        let smoothItem = NSMenuItem()
+        smoothItem.view = smoothContainer
+        submenu.addItem(smoothItem)
+
+        submenu.addItem(NSMenuItem.separator())
+
+        let presetsHeader = NSMenuItem(title: "Sensitivity Presets:", action: nil, keyEquivalent: "")
+        presetsHeader.isEnabled = false
+        submenu.addItem(presetsHeader)
+
         let sensitivities: [(String, Float)] = [
+            ("Very Slow (0.25x)", 0.25),
             ("Slow (0.5x)", 0.5),
             ("Precision (0.75x)", 0.75),
-            ("Normal (1x)", 1.0),
+            ("Normal (1.0x)", 1.0),
             ("Fast (1.5x)", 1.5),
-            ("Very Fast (2x)", 2.0),
+            ("Very Fast (2.0x)", 2.0),
         ]
 
         for (title, value) in sensitivities {
@@ -426,7 +498,7 @@ public class MenuBarController: NSObject, NSMenuDelegate {
                 title: title, action: #selector(setSensitivity(_:)), keyEquivalent: "")
             menuItem.target = self  // IMPORTANT: Set target
             menuItem.representedObject = value
-            if abs(Float(preferences.dragSensitivity) - value) < 0.01 {
+            if abs(Float(preferences.dragSensitivity) - value) < 0.02 {
                 menuItem.state = .on
             }
             submenu.addItem(menuItem)
@@ -434,6 +506,15 @@ public class MenuBarController: NSObject, NSMenuDelegate {
 
         item.submenu = submenu
         return item
+    }
+
+    private func formatSensitivityLabel(_ value: Double) -> String {
+        unsafe String(format: "Sensitivity: %.2fx", value)
+    }
+
+    private func formatSmoothingLabel(_ value: Double) -> String {
+        let pct = Int((value * 100).rounded())
+        return "Smoothing: \(pct)%"
     }
 
     private func createAdvancedMenu() -> NSMenuItem {
@@ -732,6 +813,17 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         addAllowedApplication(app)
     }
 
+    @objc func toggleLockCursorForApplication(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        toggleLockCursor(at: index)
+    }
+
+    func toggleLockCursor(at index: Int) {
+        guard preferences.allowedApplications.indices.contains(index) else { return }
+        preferences.allowedApplications[index].lockCursorDuringDrag.toggle()
+        applyAllowlistPreferences()
+    }
+
     @objc func removeAllowedApplication(_ sender: NSMenuItem) {
         guard let index = sender.representedObject as? Int,
               preferences.allowedApplications.indices.contains(index)
@@ -805,21 +897,60 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
     }
 
+    @objc func sensitivitySliderChanged(_ sender: NSSlider) {
+        let snapped = (sender.doubleValue * 20.0).rounded() / 20.0
+        let clamped = max(0.1, min(2.0, snapped))
+        applySensitivity(clamped, updateSlider: false)
+    }
+
+    @objc func smoothingSliderChanged(_ sender: NSSlider) {
+        let snapped = (sender.doubleValue * 20.0).rounded() / 20.0
+        let clamped = max(0.0, min(0.75, snapped))
+        preferences.smoothingFactor = clamped
+        smoothingLabel?.stringValue = formatSmoothingLabel(clamped)
+
+        var config = multitouchManager?.configuration ?? GestureConfiguration()
+        config.smoothingFactor = Float(clamped)
+        multitouchManager?.updateConfiguration(config)
+
+        NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
+    }
+
     @objc func setSensitivity(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? Float else { return }
 
-        // Update UI
         if let menu = unsafe sender.menu {
             for item in menu.items {
-                item.state = item == sender ? .on : .off
+                if item.action == #selector(setSensitivity(_:)) {
+                    item.state = item == sender ? .on : .off
+                }
             }
         }
 
-        // Update preferences and manager
-        preferences.dragSensitivity = Double(value)
-        multitouchManager?.configuration.sensitivity = value
+        applySensitivity(Double(value), updateSlider: true)
+    }
 
-        // Notify delegate to save preferences
+    private func applySensitivity(_ value: Double, updateSlider: Bool) {
+        preferences.dragSensitivity = value
+        sensitivityLabel?.stringValue = formatSensitivityLabel(value)
+        if updateSlider {
+            sensitivitySlider?.doubleValue = value
+        }
+
+        var config = multitouchManager?.configuration ?? GestureConfiguration()
+        config.sensitivity = Float(value)
+        multitouchManager?.updateConfiguration(config)
+
+        if let menu = unsafe sensitivitySlider?.enclosingMenuItem?.menu {
+            for item in menu.items {
+                if item.action == #selector(setSensitivity(_:)),
+                   let preset = item.representedObject as? Float
+                {
+                    item.state = abs(Float(value) - preset) < 0.02 ? .on : .off
+                }
+            }
+        }
+
         NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
     }
 
@@ -1114,9 +1245,8 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         setMenuBarVisible(false)
     }
 
-    /// Show the menu bar icon (no-op if already visible). Called from Spotlight reopen.
+    /// Show the menu bar icon and open its menu. Called from Spotlight / Applications reopen.
     public func showMenuBarIcon() {
-        guard !isMenuBarVisible else { return }
         setMenuBarVisible(true)
     }
 
@@ -1137,11 +1267,23 @@ public class MenuBarController: NSObject, NSMenuDelegate {
             updateStatusIcon(enabled: isEnabled)
             buildMenu()
 
-            // Pop the menu open so the user knows it's back
-            // Skip during tests — performClick opens a modal menu loop that stalls CI
+            // Pop the menu open so reopening from Spotlight / Applications always shows controls,
+            // even if the status item was already visible, clipped by a MacBook notch, or hidden
+            // by macOS Control Center.
+            // Skip during tests — performClick/popUp opens a modal menu loop that stalls CI.
             let isRunningTests = NSClassFromString("XCTestCase") != nil
-            if !isRunningTests, let button = statusItem.button {
-                button.performClick(nil)
+                || ProcessInfo.processInfo.environment["CI"] != nil
+            if !isRunningTests {
+                NSApp.activate(ignoringOtherApps: true)
+                if let button = statusItem.button,
+                   let buttonWindow = button.window,
+                   buttonWindow.isVisible,
+                   buttonWindow.frame.width > 0
+                {
+                    button.performClick(nil)
+                } else {
+                    statusItem.menu?.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+                }
             }
         }
     }

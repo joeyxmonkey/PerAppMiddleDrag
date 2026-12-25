@@ -339,14 +339,12 @@ class DeviceMonitor: TouchDeviceProviding {
 
         guard stillRunning else { return false }
 
-        // Pass touch data to delegate for gesture processing
-        unsafe delegate?.deviceMonitor(
-            self, didReceiveTouches: touches, count: count, timestamp: timestamp)
-
-        // Never consume at the device level - let all touches through to the system
-        // Event suppression is handled by the CGEventTap in MultitouchManager
-        // This ensures 4-finger gestures (Mission Control) and 2-finger scrolling work
-        return false
+        // Pass touch data to delegate for gesture processing.
+        // Return true only when the delegate actively consumes 3-finger frames
+        // inside a permitted app, leaving all other touches (2-finger scroll,
+        // 4-finger Mission Control, and everything outside allowed apps) untouched.
+        return unsafe delegate?.deviceMonitor(
+            self, didReceiveTouches: touches, count: count, timestamp: timestamp) ?? false
     }
 }
 
@@ -360,10 +358,14 @@ class DeviceMonitor: TouchDeviceProviding {
     ///   - touches: Raw pointer to touch data array
     ///   - count: Number of touches
     ///   - timestamp: Timestamp of the touch frame
+    /// - Returns: `true` to ask MultitouchSupport to consume the frame (suppressing
+    ///            conflicting system 3-finger gestures inside permitted apps),
+    ///            `false` to pass all touches through untouched.
+    @discardableResult
     func deviceMonitor(
         _ monitor: DeviceMonitor,
         didReceiveTouches touches: UnsafeMutableRawPointer,
         count: Int32,
         timestamp: Double
-    )
+    ) -> Bool
 }

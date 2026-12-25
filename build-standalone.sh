@@ -476,6 +476,86 @@ func runAll() {
     expect(permAlert.buttons.count == 2, "Permission alert has Open Settings + Later buttons")
     expect(permAlert.messageText.contains("Accessibility"), "Permission alert mentions Accessibility")
 
+    print("8. Per-app lockCursorDuringDrag, sub-pixel accumulation & DockControl/scroll suppression")
+    expect(sampleGame.lockCursorDuringDrag == false, "New apps default to lockCursorDuringDrag = false")
+    let legacyJSON = #"[{"displayName":"Sample Game","executableName":"samplegame"}]"#.data(using: .utf8)!
+    let decodedLegacy = try? JSONDecoder().decode([AllowedApplication].self, from: legacyJSON)
+    expect(decodedLegacy?.count == 1 && decodedLegacy?[0].lockCursorDuringDrag == false, "Legacy allowlist JSON decodes cleanly with lockCursorDuringDrag = false")
+
+    let lockGen = MouseEventGenerator()
+    lockGen.lockCursorDuringDrag = true
+    lockGen.startDrag(at: CGPoint(x: 300, y: 300))
+    let anchor = lockGen.dragAnchorPosition
+    expect(lockGen.isActiveDragLockingCursor, "Active drag locks cursor when enabled")
+    lockGen.updateDrag(deltaX: 50, deltaY: -40)
+    expect(lockGen.dragAnchorPosition == anchor, "Locked drag preserves anchor position")
+    expect(lockGen.lastDragPosition.x > anchor.x, "Locked drag advances synthetic event position for absolute-position apps")
+    lockGen.releaseDragSynchronously()
+    expect(!lockGen.isActiveDragLockingCursor, "Releasing drag clears active lock flag")
+
+    let unlockGen = MouseEventGenerator()
+    unlockGen.lockCursorDuringDrag = false
+    unlockGen.smoothingFactor = 0
+    unlockGen.startDrag(at: CGPoint(x: 300, y: 300))
+    let unlockAnchor = unlockGen.dragAnchorPosition
+    unlockGen.updateDrag(deltaX: 0.4, deltaY: 0.4)
+    unlockGen.updateDrag(deltaX: 0.4, deltaY: 0.4)
+    expect(unlockGen.lastDragPosition.x > unlockAnchor.x && unlockGen.lastDragPosition.y > unlockAnchor.y, "Sub-pixel unlocked drags accumulate cleanly without stalling")
+    unlockGen.releaseDragSynchronously()
+
+    let dockManager = MultitouchManager(
+        deviceProviderFactory: { MockDevice() },
+        eventTapSetup: { true },
+        foregroundAppMonitor: MockAppMonitor(sampleGameID)
+    )
+    var dockConfig = UserPreferences().gestureConfig
+    dockConfig.allowedApplications = [sampleGame]
+    dockManager.updateConfiguration(dockConfig)
+    dockManager.start()
+    if let dummyEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left),
+       let dockType = CGEventType(rawValue: 30),
+       let phaseField = CGEventField(rawValue: 132)
+    {
+        dockManager.currentFingerCount = 4
+        dummyEvent.setIntegerValueField(phaseField, value: 1)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "4-finger DockControl passes through inside allowed app")
+
+        dockManager.currentFingerCount = 3
+        dummyEvent.setIntegerValueField(phaseField, value: 1)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) == nil, "3-finger DockControl began suppressed inside allowed app")
+        dummyEvent.setIntegerValueField(phaseField, value: 2)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) == nil, "3-finger DockControl changed suppressed (phase-balanced)")
+        dummyEvent.setIntegerValueField(phaseField, value: 4)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) == nil, "3-finger DockControl ended suppressed (phase-balanced)")
+
+        if let scrollEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 10, wheel2: 0, wheel3: 0) {
+            dockManager.currentFingerCount = 3
+            expect(dockManager.processEvent(scrollEvent, type: .scrollWheel) == nil, "Accidental scrollWheel suppressed while 3 fingers touching")
+            dockManager.currentFingerCount = 2
+            scrollEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
+            expect(dockManager.processEvent(scrollEvent, type: .scrollWheel) != nil, "Intentional 2-finger scrollWheel passes through cleanly")
+        }
+    }
+    dockManager.stop()
+
+    let lockMenuManager = MultitouchManager(
+        deviceProviderFactory: { MockDevice() },
+        eventTapSetup: { true },
+        foregroundAppMonitor: MockAppMonitor(sampleGameID)
+    )
+    var lockPrefs = UserPreferences()
+    lockPrefs.allowedApplications = [sampleGame]
+    lockMenuManager.updateConfiguration(lockPrefs.gestureConfig)
+    lockMenuManager.start()
+    let lockController = MenuBarController(multitouchManager: lockMenuManager, preferences: lockPrefs)
+    lockController.buildMenu()
+    expect(lockMenuManager.configuration.shouldLockCursorDuringDrag(for: sampleGameID) == false, "Sample game starts unlocked")
+    lockController.toggleLockCursor(at: 0)
+    expect(lockMenuManager.configuration.shouldLockCursorDuringDrag(for: sampleGameID) == true, "Per-app toggle locks cursor live")
+    lockController.toggleLockCursor(at: 0)
+    expect(lockMenuManager.configuration.shouldLockCursorDuringDrag(for: sampleGameID) == false, "Per-app toggle unlocks cursor live")
+    lockMenuManager.stop()
+
     print("\nSummary: \(Results.passed) passed, \(Results.failed) failed")
     if Results.failed > 0 { exit(1) }
 }
