@@ -1084,7 +1084,11 @@ public final class MultitouchManager: @unchecked Sendable {
 
         // Suppress stray mouseMoved events while actively middle-dragging so trackpad
         // hardware movement never fights synthetic drag events in games/3D viewports.
+        // Allow our own anchor-sync mouseMoved (0x4D44) through cleanly.
         if type == .mouseMoved {
+            if isOurEvent {
+                return unsafe Unmanaged.passUnretained(event)
+            }
             if gestureActive || (timeSinceGestureEnd < 0.08 && lastGestureWasActive) {
                 return nil
             }
