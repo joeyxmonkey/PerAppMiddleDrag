@@ -30,6 +30,11 @@ final class MouseEventGenerator: @unchecked Sendable {
     private var pendingLockedDeltaX: CGFloat = 0
     private var pendingLockedDeltaY: CGFloat = 0
 
+    /// Thread-safe read of whether a synthetic middle-mouse drag is currently held.
+    internal var isDragging: Bool {
+        stateLock.withLock { _isMiddleMouseDown }
+    }
+
     /// Exposed for unit testing: whether the active drag session is locking the cursor.
     internal var isActiveDragLockingCursor: Bool {
         stateLock.withLock { _isMiddleMouseDown && _activeDragLocksCursor }
@@ -73,6 +78,7 @@ final class MouseEventGenerator: @unchecked Sendable {
     // Smoothing state for EMA (exponential moving average)
     private var previousDeltaX: CGFloat = 0
     private var previousDeltaY: CGFloat = 0
+    private var lastDragUpdateTime: CFTimeInterval = 0
     
     // Accumulated drag position: seeded at startDrag from the real cursor,
     // then advanced purely by adding deltas. Used as the event position field
@@ -156,6 +162,7 @@ final class MouseEventGenerator: @unchecked Sendable {
         previousDeltaY = 0
         pendingLockedDeltaX = 0
         pendingLockedDeltaY = 0
+        lastDragUpdateTime = 0
 
         // Seed accumulated drag position and anchor from actual cursor
         lastDragPosition = quartzPos
@@ -203,7 +210,12 @@ final class MouseEventGenerator: @unchecked Sendable {
         startWatchdog()
     }
 
-    /// Magic number to identify our own events (0x4D44 = 'MD')
+    /// Reset EMA smoothing state when fingers hold still so movement stops crisply with zero coasting.
+    func resetSmoothing() {
+        previousDeltaX = 0
+        previousDeltaY = 0
+        lastDragUpdateTime = 0
+    }
     private let magicUserData: Int64 = 0x4D44
 
     /// Update drag position with delta movement
@@ -213,9 +225,29 @@ final class MouseEventGenerator: @unchecked Sendable {
     func updateDrag(deltaX: CGFloat, deltaY: CGFloat) {
         guard isMiddleMouseDown else { return }
 
+        let now = CACurrentMediaTime()
         activityLock.lock()
-        lastActivityTime = CACurrentMediaTime()
+        lastActivityTime = now
         activityLock.unlock()
+
+        // If fingers paused for >25ms, reset prior EMA velocity so old momentum
+        // never shoves/overshoots the camera when movement stops or resumes.
+        if lastDragUpdateTime > 0 && (now - lastDragUpdateTime) > 0.025 {
+            previousDeltaX = 0
+            previousDeltaY = 0
+        }
+        lastDragUpdateTime = now
+
+        // On immediate direction reversal (e.g., UP -> DOWN), reset prior EMA velocity
+        // on that axis so the camera reverses on the very first frame with zero overshoot.
+        if deltaX * previousDeltaX < 0 {
+            previousDeltaX = 0
+            pendingLockedDeltaX = 0
+        }
+        if deltaY * previousDeltaY < 0 {
+            previousDeltaY = 0
+            pendingLockedDeltaY = 0
+        }
 
         // Apply EMA smoothing
         let factor = CGFloat(smoothingFactor)

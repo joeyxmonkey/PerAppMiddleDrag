@@ -19,6 +19,7 @@ class GestureRecognizer {
     // Position tracking
     private var lastFingerPositions: [MTPoint] = []
     private var gestureStartTime: Double = 0
+    private var lastProcessedTimestamp: Double = 0
     private var gestureStartPosition: MTPoint?
     private var lastCentroid: MTPoint?
     private var frameCount: Int = 0
@@ -27,9 +28,8 @@ class GestureRecognizer {
     private var stableFrameCount: Int = 0
     private var needsCentroidReanchor: Bool = false
 
-    /// Grace frames before ending an active drag when a finger briefly lightens (~45ms at 120Hz).
-    /// Prevents mid-drag disconnects and accidental 2-finger scroll bursts during camera panning.
-    private let dragDropGraceFrames: Int = 5
+    /// Grace frames before ending an active drag (~16ms at 120Hz) so lifting fingers stops crisply.
+    private let dragDropGraceFrames: Int = 2
     private let tapDropGraceFrames: Int = 2
 
     // Cooldown after 4-finger cancellation
@@ -48,6 +48,14 @@ class GestureRecognizer {
         _ touches: UnsafeMutableRawPointer, count: Int, timestamp: Double,
         modifierFlags: CGEventFlags
     ) {
+        // Drop duplicate or out-of-order frames so timestamps remain strictly monotonic
+        if timestamp > 0 && lastProcessedTimestamp > 0 && timestamp <= lastProcessedTimestamp {
+            return
+        }
+        if timestamp > 0 {
+            lastProcessedTimestamp = timestamp
+        }
+
         let touchArray = unsafe touches.bindMemory(to: MTTouch.self, capacity: count)
 
         // Check modifier key requirement first (if enabled)
@@ -162,6 +170,7 @@ class GestureRecognizer {
         gestureStartPosition = nil
         lastCentroid = nil
         gestureStartTime = 0
+        lastProcessedTimestamp = 0
         frameCount = 0
         stableFrameCount = 0
         needsCentroidReanchor = false
@@ -184,10 +193,10 @@ class GestureRecognizer {
             return
         }
 
-        // Filter large centroid jumps from finger add/remove (not fast movement)
+        // Filter large centroid jumps from finger add/remove or lift-off roll spikes
         if let last = lastCentroid {
             let jump = centroid.distance(to: last)
-            if jump > 0.10 {
+            if jump > 0.12 {
                 lastCentroid = centroid
                 lastFingerPositions = fingers
                 return
@@ -223,8 +232,8 @@ class GestureRecognizer {
                 let deltaX = centroid.x - last.x
                 let deltaY = centroid.y - last.y
 
-                // Filter jumps from finger changes
-                let maxDelta: Float = 0.10
+                // Filter outlier spikes from finger roll/lift-off
+                let maxDelta: Float = 0.12
                 if abs(deltaX) < maxDelta && abs(deltaY) < maxDelta {
                     if abs(deltaX) > 0.00005 || abs(deltaY) > 0.00005 {
                         let gestureData = GestureData(
@@ -236,6 +245,8 @@ class GestureRecognizer {
                             lastPosition: last
                         )
                         delegate?.gestureRecognizerDidUpdateDragging(self, with: gestureData)
+                    } else {
+                        delegate?.gestureRecognizerDidPauseDragging(self)
                     }
                 }
             }
@@ -336,6 +347,9 @@ protocol GestureRecognizerDelegate: AnyObject {
     /// Called during drag with movement data
     func gestureRecognizerDidUpdateDragging(_ recognizer: GestureRecognizer, with data: GestureData)
 
+    /// Called when fingers stop moving while still holding a drag (clears EMA momentum)
+    func gestureRecognizerDidPauseDragging(_ recognizer: GestureRecognizer)
+
     /// Called when dragging ends normally (user lifted fingers)
     func gestureRecognizerDidEndDragging(_ recognizer: GestureRecognizer)
 
@@ -344,4 +358,8 @@ protocol GestureRecognizerDelegate: AnyObject {
 
     /// Called when dragging is cancelled (e.g., 4th finger added for Mission Control)
     func gestureRecognizerDidCancelDragging(_ recognizer: GestureRecognizer)
+}
+
+extension GestureRecognizerDelegate {
+    func gestureRecognizerDidPauseDragging(_ recognizer: GestureRecognizer) {}
 }

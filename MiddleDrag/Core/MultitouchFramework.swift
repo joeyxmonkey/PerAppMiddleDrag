@@ -50,6 +50,10 @@ func MTDeviceStop(_ device: MTDeviceRef)
 @_silgen_name("MTDeviceIsRunning")
 func MTDeviceIsRunning(_ device: MTDeviceRef) -> Bool
 
+/// Get the hardware device ID for a multitouch device (used to deduplicate handles)
+@_silgen_name("MTDeviceGetDeviceID")
+func MTDeviceGetDeviceID(_ device: MTDeviceRef, _ deviceID: UnsafeMutablePointer<UInt64>) -> Int32
+
 // MARK: - Callback Registration
 
 /// Register a callback to receive touch frame data

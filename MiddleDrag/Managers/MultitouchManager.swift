@@ -1048,7 +1048,10 @@ public final class MultitouchManager: @unchecked Sendable {
         // We use isInThreeFingerGesture and isActivelyDragging instead of checking
         // fingerCountSafe or gestureRecognizer.state directly, because those flags
         // are only set when a valid gesture actually starts (respecting modifier keys)
-        let gestureActive = modifierKeyHeld && (isInThreeFingerGesture || isActivelyDragging)
+        // Include mouseGenerator.isDragging (synchronous lock read) so hardware trackpad
+        // otherMouseDragged events are suppressed from the exact instant startDrag() posts
+        // MIDDLE_DOWN, with zero async race window.
+        let gestureActive = modifierKeyHeld && (isInThreeFingerGesture || isActivelyDragging || mouseGenerator.isDragging)
 
         if isMiddleButton && isOurEvent {
             return unsafe Unmanaged.passUnretained(event)
@@ -1107,11 +1110,12 @@ public final class MultitouchManager: @unchecked Sendable {
             }
         }
 
-        // Suppress left/right events during gesture or shortly after
-        // Only suppress after gesture end if the last gesture was actually active (not cancelled)
+        // Suppress ALL non-MiddleDrag mouse events (including hardware-generated otherMouseDragged
+        // that macOS emits from trackpad movement while our synthetic middle button is held down!).
+        // Our own synthetic middle events already passed through above via `if isMiddleButton && isOurEvent`.
         let shouldSuppress = gestureActive || (timeSinceGestureEnd < 0.15 && lastGestureWasActive)
 
-        if shouldSuppress && !isMiddleButton {
+        if shouldSuppress && !isOurEvent {
             return nil  // Suppress the event
         }
 
@@ -1435,6 +1439,11 @@ extension MultitouchManager: GestureRecognizerDelegate {
         let scaledDeltaY = -delta.y * baseScaleY  // Invert Y for natural movement
 
         mouseGenerator.updateDrag(deltaX: scaledDeltaX, deltaY: scaledDeltaY)
+    }
+
+    func gestureRecognizerDidPauseDragging(_ recognizer: GestureRecognizer) {
+        guard !shouldPassThroughCurrentGesture else { return }
+        mouseGenerator.resetSmoothing()
     }
 
     func gestureRecognizerDidEndDragging(_ recognizer: GestureRecognizer) {

@@ -162,6 +162,7 @@ class DeviceMonitor: TouchDeviceProviding {
         Log.info("DeviceMonitor starting...", category: .device)
 
         var deviceCount = 0
+        var registeredDeviceIDs: Set<UInt64> = []
         unsafe registeredDevices.removeAll()  // Clear any previous registrations
 
         // Try to get all devices
@@ -173,9 +174,18 @@ class DeviceMonitor: TouchDeviceProviding {
                 let devicePtr = unsafe CFArrayGetValueAtIndex(deviceList, i)
                 if let dev = unsafe devicePtr {
                     let deviceRef = unsafe UnsafeMutableRawPointer(mutating: dev)
+                    var hardwareID: UInt64 = 0
+                    let gotID = unsafe MTDeviceGetDeviceID(deviceRef, &hardwareID) == 0
+                    if gotID && hardwareID != 0 && registeredDeviceIDs.contains(hardwareID) {
+                        Log.debug("Skipping duplicate multitouch device handle (id=\(hardwareID))", category: .device)
+                        continue
+                    }
                     unsafe MTRegisterContactFrameCallback(deviceRef, deviceContactCallback)
                     unsafe MTDeviceStart(deviceRef, 0)
                     unsafe registeredDevices.insert(deviceRef)
+                    if gotID && hardwareID != 0 {
+                        registeredDeviceIDs.insert(hardwareID)
+                    }
                     deviceCount += 1
 
                     if unsafe device == nil {
@@ -187,19 +197,26 @@ class DeviceMonitor: TouchDeviceProviding {
             Log.warning("MTDeviceCreateList returned nil, trying default device", category: .device)
         }
 
-        // Also try the default device if not already registered
-        if let defaultDevice = unsafe MultitouchFramework.shared.getDefaultDevice() {
-            if unsafe !registeredDevices.contains(defaultDevice) {
+        // Only fall back to MTDeviceCreateDefault() if MTDeviceCreateList() found no devices.
+        // Calling MTDeviceCreateDefault() after MTDeviceStart returns a DIFFERENT pointer for the
+        // SAME physical trackpad (same hardware ID), which previously registered two concurrent
+        // callbacks on one trackpad and caused interleaved, out-of-order touch frames!
+        if deviceCount == 0, let defaultDevice = unsafe MultitouchFramework.shared.getDefaultDevice() {
+            var hardwareID: UInt64 = 0
+            let gotID = unsafe MTDeviceGetDeviceID(defaultDevice, &hardwareID) == 0
+            let isDuplicateID = gotID && hardwareID != 0 && registeredDeviceIDs.contains(hardwareID)
+            if unsafe !registeredDevices.contains(defaultDevice) && !isDuplicateID {
                 unsafe MTRegisterContactFrameCallback(defaultDevice, deviceContactCallback)
                 unsafe MTDeviceStart(defaultDevice, 0)
                 unsafe registeredDevices.insert(defaultDevice)
+                if gotID && hardwareID != 0 {
+                    registeredDeviceIDs.insert(hardwareID)
+                }
                 deviceCount += 1
 
                 if unsafe device == nil {
                     unsafe device = unsafe defaultDevice
                 }
-            } else {
-                Log.debug("Default device already registered from device list", category: .device)
             }
         }
 
