@@ -21,10 +21,11 @@ public class MenuBarController: NSObject, NSMenuDelegate {
     private var preferences: UserPreferences
     private(set) var isMenuBarVisible = true
     private weak var runningAppsSubmenu: NSMenu?
-    private weak var sensitivityLabel: NSTextField?
-    private weak var sensitivitySlider: NSSlider?
-    private weak var smoothingLabel: NSTextField?
-    private weak var smoothingSlider: NSSlider?
+    private weak var sensitivitySubmenu: NSMenu?
+    private weak var sensitivitySliderView: MenuSliderView?
+    private weak var smoothingSliderView: MenuSliderView?
+    private var isMenuOpen = false
+    private var needsMenuRebuildAfterClose = false
 
     // Menu item tags for easy reference
     private enum MenuItemTag: Int {
@@ -141,6 +142,7 @@ public class MenuBarController: NSObject, NSMenuDelegate {
 
     func buildMenu() {
         let menu = NSMenu()
+        menu.delegate = self
 
         // Status
         menu.addItem(createStatusItem())
@@ -318,6 +320,33 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         return rootItem
     }
 
+    public func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem.menu {
+            isMenuOpen = true
+        } else if menu === sensitivitySubmenu {
+            sensitivitySliderView?.value = preferences.dragSensitivity
+            smoothingSliderView?.value = preferences.smoothingFactor
+        }
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        if menu === statusItem.menu {
+            isMenuOpen = false
+            if needsMenuRebuildAfterClose {
+                needsMenuRebuildAfterClose = false
+                buildMenu()
+            }
+        }
+    }
+
+    private func scheduleMenuRebuild() {
+        if isMenuOpen {
+            needsMenuRebuildAfterClose = true
+        } else {
+            buildMenu()
+        }
+    }
+
     public func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === runningAppsSubmenu else { return }
         menu.removeAllItems()
@@ -429,53 +458,47 @@ public class MenuBarController: NSObject, NSMenuDelegate {
     private func createSensitivityMenu() -> NSMenuItem {
         let item = NSMenuItem(title: "Drag Sensitivity & Smoothing", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
+        submenu.delegate = self
+        self.sensitivitySubmenu = submenu
 
         // Interactive Sensitivity Slider
-        let sliderContainer = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 52))
-        let label = NSTextField(labelWithString: formatSensitivityLabel(preferences.dragSensitivity))
-        label.font = .systemFont(ofSize: 12, weight: .medium)
-        label.frame = NSRect(x: 16, y: 29, width: 192, height: 16)
-        sliderContainer.addSubview(label)
-        self.sensitivityLabel = label
-
-        let slider = NSSlider(
+        let sensitivityView = MenuSliderView(
+            title: "Sensitivity",
             value: preferences.dragSensitivity,
             minValue: 0.1,
             maxValue: 3.0,
-            target: self,
-            action: #selector(sensitivitySliderChanged(_:))
+            step: 0.05,
+            formatValue: { [weak self] value in
+                self?.formatSensitivityValue(value) ?? ""
+            }
         )
-        slider.isContinuous = true
-        slider.frame = NSRect(x: 16, y: 6, width: 192, height: 20)
-        sliderContainer.addSubview(slider)
-        self.sensitivitySlider = slider
+        sensitivityView.onValueChanged = { [weak self] newValue, isFinal in
+            self?.applySensitivity(newValue, updateSlider: false, commit: isFinal)
+        }
+        self.sensitivitySliderView = sensitivityView
 
         let sliderItem = NSMenuItem()
-        sliderItem.view = sliderContainer
+        sliderItem.view = sensitivityView
         submenu.addItem(sliderItem)
 
         // Interactive Smoothing Slider
-        let smoothContainer = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 52))
-        let smoothLabel = NSTextField(labelWithString: formatSmoothingLabel(preferences.smoothingFactor))
-        smoothLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        smoothLabel.frame = NSRect(x: 16, y: 29, width: 192, height: 16)
-        smoothContainer.addSubview(smoothLabel)
-        self.smoothingLabel = smoothLabel
-
-        let smoothSlider = NSSlider(
+        let smoothingView = MenuSliderView(
+            title: "Smoothing",
             value: preferences.smoothingFactor,
             minValue: 0.0,
             maxValue: 0.75,
-            target: self,
-            action: #selector(smoothingSliderChanged(_:))
+            step: 0.01,
+            formatValue: { [weak self] value in
+                self?.formatSmoothingValue(value) ?? ""
+            }
         )
-        smoothSlider.isContinuous = true
-        smoothSlider.frame = NSRect(x: 16, y: 6, width: 192, height: 20)
-        smoothContainer.addSubview(smoothSlider)
-        self.smoothingSlider = smoothSlider
+        smoothingView.onValueChanged = { [weak self] newValue, isFinal in
+            self?.applySmoothing(newValue, updateSlider: false, commit: isFinal)
+        }
+        self.smoothingSliderView = smoothingView
 
         let smoothItem = NSMenuItem()
-        smoothItem.view = smoothContainer
+        smoothItem.view = smoothingView
         submenu.addItem(smoothItem)
 
         submenu.addItem(NSMenuItem.separator())
@@ -499,9 +522,6 @@ public class MenuBarController: NSObject, NSMenuDelegate {
                 title: title, action: #selector(setSensitivity(_:)), keyEquivalent: "")
             menuItem.target = self  // IMPORTANT: Set target
             menuItem.representedObject = value
-            if abs(Float(preferences.dragSensitivity) - value) < 0.02 {
-                menuItem.state = .on
-            }
             submenu.addItem(menuItem)
         }
 
@@ -509,13 +529,13 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func formatSensitivityLabel(_ value: Double) -> String {
-        unsafe String(format: "Sensitivity: %.2fx", value)
+    private func formatSensitivityValue(_ value: Double) -> String {
+        unsafe String(format: "%.2fx", value)
     }
 
-    private func formatSmoothingLabel(_ value: Double) -> String {
+    private func formatSmoothingValue(_ value: Double) -> String {
         let pct = Int((value * 100).rounded())
-        return "Smoothing: \(pct)%"
+        return "\(pct)%"
     }
 
     private func createAdvancedMenu() -> NSMenuItem {
@@ -761,18 +781,18 @@ public class MenuBarController: NSObject, NSMenuDelegate {
     @objc func deviceDidConnect() {
         let isEnabled = multitouchManager?.isEnabled ?? false
         updateStatusIcon(enabled: isEnabled)
-        buildMenu()
+        scheduleMenuRebuild()
     }
 
     @objc func pollingDidTimeout() {
         updateStatusIcon(enabled: false)
-        buildMenu()
+        scheduleMenuRebuild()
     }
 
     @objc func foregroundAppDidChange() {
         let isEnabled = multitouchManager?.isEnabled ?? false
         updateStatusIcon(enabled: isEnabled)
-        buildMenu()
+        scheduleMenuRebuild()
     }
 
     @objc func requestAccessibilityPermission() {
@@ -898,61 +918,41 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
     }
 
-    @objc func sensitivitySliderChanged(_ sender: NSSlider) {
-        let snapped = (sender.doubleValue * 20.0).rounded() / 20.0
-        let clamped = max(0.1, min(3.0, snapped))
-        applySensitivity(clamped, updateSlider: false)
+    @objc func setSensitivity(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Float else { return }
+        applySensitivity(Double(value), updateSlider: true, commit: true)
     }
 
-    @objc func smoothingSliderChanged(_ sender: NSSlider) {
-        let snapped = (sender.doubleValue * 20.0).rounded() / 20.0
-        let clamped = max(0.0, min(0.75, snapped))
+    private func applySensitivity(_ value: Double, updateSlider: Bool, commit: Bool) {
+        let clamped = max(0.1, min(3.0, value))
+        preferences.dragSensitivity = clamped
+        if updateSlider {
+            sensitivitySliderView?.value = clamped
+        }
+
+        var config = multitouchManager?.configuration ?? GestureConfiguration()
+        config.sensitivity = Float(clamped)
+        multitouchManager?.updateConfiguration(config)
+
+        if commit {
+            NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
+        }
+    }
+
+    private func applySmoothing(_ value: Double, updateSlider: Bool, commit: Bool) {
+        let clamped = max(0.0, min(0.75, value))
         preferences.smoothingFactor = clamped
-        smoothingLabel?.stringValue = formatSmoothingLabel(clamped)
+        if updateSlider {
+            smoothingSliderView?.value = clamped
+        }
 
         var config = multitouchManager?.configuration ?? GestureConfiguration()
         config.smoothingFactor = Float(clamped)
         multitouchManager?.updateConfiguration(config)
 
-        NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
-    }
-
-    @objc func setSensitivity(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? Float else { return }
-
-        if let menu = unsafe sender.menu {
-            for item in menu.items {
-                if item.action == #selector(setSensitivity(_:)) {
-                    item.state = item == sender ? .on : .off
-                }
-            }
+        if commit {
+            NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
         }
-
-        applySensitivity(Double(value), updateSlider: true)
-    }
-
-    private func applySensitivity(_ value: Double, updateSlider: Bool) {
-        preferences.dragSensitivity = value
-        sensitivityLabel?.stringValue = formatSensitivityLabel(value)
-        if updateSlider {
-            sensitivitySlider?.doubleValue = value
-        }
-
-        var config = multitouchManager?.configuration ?? GestureConfiguration()
-        config.sensitivity = Float(value)
-        multitouchManager?.updateConfiguration(config)
-
-        if let menu = unsafe sensitivitySlider?.enclosingMenuItem?.menu {
-            for item in menu.items {
-                if item.action == #selector(setSensitivity(_:)),
-                   let preset = item.representedObject as? Float
-                {
-                    item.state = abs(Float(value) - preset) < 0.02 ? .on : .off
-                }
-            }
-        }
-
-        NotificationCenter.default.post(name: .preferencesChanged, object: preferences)
     }
 
     @objc func configureSystemGestures() {
@@ -1286,6 +1286,225 @@ public class MenuBarController: NSObject, NSMenuDelegate {
                     statusItem.menu?.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Menu Slider View
+
+/// Self-contained slider row built specifically for NSMenuItem.view.
+/// Renders its own accent-colored track fill and circular knob so the active
+/// blue fill never disappears in non-key accessory-app menu windows, accepts
+/// the very first click/drag immediately, and tracks cleanly in .eventTracking
+/// mode without mutating sibling menu items.
+@MainActor
+private final class MenuSliderView: NSView {
+    private let horizontalInset: CGFloat = 16
+    private let trackMidY: CGFloat = 15
+    private let trackHeight: CGFloat = 4
+    private let restingKnobDiameter: CGFloat = 16
+    private let activeKnobDiameter: CGFloat = 17
+
+    private let minValue: Double
+    private let maxValue: Double
+    private let step: Double
+    private let formatValue: (Double) -> String
+
+    private let titleLabel: NSTextField
+    private let valueLabel: NSTextField
+    private var isTracking = false
+
+    var onValueChanged: ((Double, Bool) -> Void)?
+
+    var value: Double {
+        didSet {
+            let clamped = max(minValue, min(maxValue, value))
+            if value != clamped {
+                value = clamped
+                return
+            }
+            valueLabel.stringValue = formatValue(clamped)
+            needsDisplay = true
+        }
+    }
+
+    init(
+        title: String,
+        value: Double,
+        minValue: Double,
+        maxValue: Double,
+        step: Double,
+        formatValue: @escaping (Double) -> String
+    ) {
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.step = step
+        self.formatValue = formatValue
+        self.value = max(minValue, min(maxValue, value))
+
+        let width: CGFloat = 236
+        let height: CGFloat = 52
+
+        let titleField = NSTextField(labelWithString: title)
+        titleField.font = .systemFont(ofSize: 12, weight: .medium)
+        titleField.textColor = .labelColor
+        titleField.frame = NSRect(x: 16, y: 31, width: 132, height: 16)
+        self.titleLabel = titleField
+
+        let valueField = NSTextField(labelWithString: formatValue(self.value))
+        valueField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        valueField.textColor = .secondaryLabelColor
+        valueField.alignment = .right
+        valueField.frame = NSRect(x: 148, y: 31, width: 72, height: 16)
+        self.valueLabel = valueField
+
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        addSubview(titleField)
+        addSubview(valueField)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    private var trackMinX: CGFloat {
+        horizontalInset + restingKnobDiameter / 2
+    }
+
+    private var trackMaxX: CGFloat {
+        bounds.width - horizontalInset - restingKnobDiameter / 2
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        let span = max(1, trackMaxX - trackMinX)
+        let normalized = CGFloat((value - minValue) / max(0.0001, maxValue - minValue))
+        let clampedFraction = max(0, min(1, normalized))
+        let knobCenterX = trackMinX + clampedFraction * span
+
+        // Unfilled track capsule
+        let trackRect = NSRect(
+            x: horizontalInset,
+            y: trackMidY - trackHeight / 2,
+            width: bounds.width - horizontalInset * 2,
+            height: trackHeight
+        )
+        let trackPath = NSBezierPath(
+            roundedRect: trackRect,
+            xRadius: trackHeight / 2,
+            yRadius: trackHeight / 2
+        )
+        NSColor.labelColor.withAlphaComponent(0.18).setFill()
+        trackPath.fill()
+
+        // Vibrant accent-colored fill track (always active blue, even in non-key menu windows)
+        if clampedFraction > 0.0001 {
+            let fillWidth = max(trackHeight, knobCenterX - horizontalInset)
+            let fillRect = NSRect(
+                x: horizontalInset,
+                y: trackMidY - trackHeight / 2,
+                width: min(trackRect.width, fillWidth),
+                height: trackHeight
+            )
+            let fillPath = NSBezierPath(
+                roundedRect: fillRect,
+                xRadius: trackHeight / 2,
+                yRadius: trackHeight / 2
+            )
+            NSColor.controlAccentColor.setFill()
+            fillPath.fill()
+        }
+
+        // Crisp circular knob with subtle shadow
+        let diameter = isTracking ? activeKnobDiameter : restingKnobDiameter
+        let knobRect = NSRect(
+            x: knobCenterX - diameter / 2,
+            y: trackMidY - diameter / 2,
+            width: diameter,
+            height: diameter
+        )
+        let knobPath = NSBezierPath(ovalIn: knobRect)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        shadow.shadowBlurRadius = 2.0
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        shadow.set()
+        let knobFill = isTracking
+            ? NSColor(calibratedWhite: 0.96, alpha: 1.0)
+            : NSColor.white
+        knobFill.setFill()
+        knobPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let strokePath = NSBezierPath(ovalIn: knobRect.insetBy(dx: 0.25, dy: 0.25))
+        strokePath.lineWidth = 0.5
+        NSColor.black.withAlphaComponent(0.18).setStroke()
+        strokePath.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isTracking = true
+        updateFromCurrentMouseLocation(isFinal: false, forceNotify: false)
+
+        while let nextEvent = NSApp.nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
+            until: .distantFuture,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            switch nextEvent.type {
+            case .leftMouseDragged:
+                updateFromCurrentMouseLocation(isFinal: false, forceNotify: false)
+            case .leftMouseUp, .keyDown:
+                isTracking = false
+                updateFromCurrentMouseLocation(isFinal: true, forceNotify: true)
+                return
+            default:
+                break
+            }
+        }
+
+        isTracking = false
+        needsDisplay = true
+        displayIfNeeded()
+        onValueChanged?(value, true)
+    }
+
+    private func updateFromCurrentMouseLocation(isFinal: Bool, forceNotify: Bool) {
+        let localX: CGFloat
+        if let window = self.window {
+            let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            localX = convert(windowPoint, from: nil).x
+        } else {
+            return
+        }
+
+        let span = max(1, trackMaxX - trackMinX)
+        let fraction = max(0, min(1, Double((localX - trackMinX) / span)))
+        let raw = minValue + fraction * (maxValue - minValue)
+        let snapped = step > 0 ? (raw / step).rounded() * step : raw
+        let clamped = max(minValue, min(maxValue, snapped))
+        let changed = abs(clamped - value) > 0.0001
+
+        if changed {
+            value = clamped
+        } else {
+            needsDisplay = true
+        }
+        valueLabel.displayIfNeeded()
+        displayIfNeeded()
+
+        if changed || forceNotify {
+            onValueChanged?(value, isFinal)
         }
     }
 }

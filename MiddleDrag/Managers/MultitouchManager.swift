@@ -808,18 +808,23 @@ public final class MultitouchManager: @unchecked Sendable {
 
     /// Update configuration
     public func updateConfiguration(_ config: GestureConfiguration) {
+        let allowlistChanged = configuration.appAllowlistEnabled != config.appAllowlistEnabled
+            || configuration.allowedApplications != config.allowedApplications
         configuration = config
         applyConfiguration()
 
-        // Re-evaluate allowlist against the current foreground app immediately
-        let activeApp = currentForegroundApp ?? foregroundAppMonitor.frontmostApplication
-        let wasAllowed = isForegroundAppAllowed
-        let nowAllowed = configuration.isApplicationAllowed(activeApp)
-        refreshForegroundAppState(
-            app: activeApp,
-            releaseHeldDrag: wasAllowed && !nowAllowed,
-            notify: true
-        )
+        // Re-evaluate allowlist against the current foreground app only when allowlist
+        // settings changed or no foreground app has been recorded yet.
+        if allowlistChanged || currentForegroundApp == nil {
+            let activeApp = currentForegroundApp ?? foregroundAppMonitor.frontmostApplication
+            let wasAllowed = isForegroundAppAllowed
+            let nowAllowed = configuration.isApplicationAllowed(activeApp)
+            refreshForegroundAppState(
+                app: activeApp,
+                releaseHeldDrag: wasAllowed && !nowAllowed,
+                notify: true
+            )
+        }
     }
     
     /// Force release any stuck middle-drag state

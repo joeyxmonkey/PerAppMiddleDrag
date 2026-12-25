@@ -220,10 +220,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func preferencesChanged(_ notification: Notification) {
         if let newPreferences = notification.object as? UserPreferences {
+            let hotKeysChanged = preferences == nil
+                || preferences.toggleHotKey != newPreferences.toggleHotKey
+                || preferences.menuBarHotKey != newPreferences.menuBarHotKey
             preferences = newPreferences
             PreferencesManager.shared.savePreferences(preferences)
             multitouchManager.updateConfiguration(preferences.gestureConfig)
-            registerHotKeys()
+            if hotKeysChanged {
+                registerHotKeys()
+            }
             Log.info("Preferences updated", category: .app)
         }
     }
