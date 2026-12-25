@@ -1436,9 +1436,9 @@ extension MultitouchManager: GestureRecognizerDelegate {
         guard delta.x != 0 || delta.y != 0 else { return }
 
         // Scale to physical MacBook / Magic Trackpad aspect ratio (~1.5:1 width:height)
-        // so horizontal and vertical camera/map motion feel symmetric and controllable.
-        let baseScaleX: CGFloat = 960.0
-        let baseScaleY: CGFloat = 640.0
+        // so horizontal and vertical camera/map motion feel symmetric and responsive.
+        let baseScaleX: CGFloat = 1650.0
+        let baseScaleY: CGFloat = 1100.0
         let scaledDeltaX = delta.x * baseScaleX
         let scaledDeltaY = -delta.y * baseScaleY  // Invert Y for natural movement
 

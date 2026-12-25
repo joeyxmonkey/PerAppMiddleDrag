@@ -13,7 +13,7 @@ Leave your native macOS trackpad gestures—especially three-finger Mission Cont
   - **Add Application…** (pick any `.app` bundle)
   - **Per-app cursor lock** (`Lock Cursor During Drag`) — keep the visible pointer anchored during three-finger drags for camera orbit / map panning apps, or leave unlocked for regular cursor movement
   - **Restrict to Allowed Apps** toggle (switch between allowlist mode and global mode anytime)
-- **Live Sensitivity & Smoothing sliders** — Tune drag speed (`0.10x`–`2.00x`) and smoothing (`0%`–`75%`) directly in the menu bar with physical trackpad aspect-ratio scaling and continuous sub-pixel accumulation.
+- **Live Sensitivity & Smoothing sliders** — Tune drag speed (`0.10x`–`3.00x`) and smoothing (`0%`–`75%`) directly in the menu bar with physical trackpad aspect-ratio scaling and continuous sub-pixel accumulation.
 - **Conflicting gesture suppression inside allowed apps** — Suppresses 3-finger Mission Control / App Exposé / Spaces swipes and accidental 2-finger scroll-zoom bursts during 3-finger drags while leaving 2-finger scrolling and 4-finger gestures working normally.
 - **Works with apps that have no `CFBundleIdentifier`** — Many games (such as Steam/Paradox titles) ship with an empty `CFBundleIdentifier` in `Info.plist`. PerAppMiddleDrag automatically falls back to matching the app's executable/bundle name.
 - **Native gestures untouched outside allowed apps** — Outside permitted apps, the `CGEventTap` is disabled and multitouch callbacks return immediately with zero allocations, zero syscalls, and zero queue dispatches.

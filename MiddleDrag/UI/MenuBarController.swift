@@ -441,7 +441,7 @@ public class MenuBarController: NSObject, NSMenuDelegate {
         let slider = NSSlider(
             value: preferences.dragSensitivity,
             minValue: 0.1,
-            maxValue: 2.0,
+            maxValue: 3.0,
             target: self,
             action: #selector(sensitivitySliderChanged(_:))
         )
@@ -491,6 +491,7 @@ public class MenuBarController: NSObject, NSMenuDelegate {
             ("Normal (1.0x)", 1.0),
             ("Fast (1.5x)", 1.5),
             ("Very Fast (2.0x)", 2.0),
+            ("Ultra (3.0x)", 3.0),
         ]
 
         for (title, value) in sensitivities {
@@ -899,7 +900,7 @@ public class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc func sensitivitySliderChanged(_ sender: NSSlider) {
         let snapped = (sender.doubleValue * 20.0).rounded() / 20.0
-        let clamped = max(0.1, min(2.0, snapped))
+        let clamped = max(0.1, min(3.0, snapped))
         applySensitivity(clamped, updateSlider: false)
     }
 
