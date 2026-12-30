@@ -21,13 +21,14 @@ public protocol ForegroundAppProviding: AnyObject {
 public final class WorkspaceForegroundAppMonitor: ForegroundAppProviding {
 
     private let notificationCenter: NotificationCenter
-    private let frontmostProvider: () -> ApplicationIdentity?
+    private let frontmostProvider: @Sendable () -> ApplicationIdentity?
     private var activateObserver: NSObjectProtocol?
     private var deactivateObserver: NSObjectProtocol?
+    private var spaceChangeObserver: NSObjectProtocol?
 
     public init(
         notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
-        frontmostProvider: @escaping () -> ApplicationIdentity? = {
+        frontmostProvider: @escaping @Sendable () -> ApplicationIdentity? = {
             NSWorkspace.shared.frontmostApplication.map(ApplicationIdentity.init(runningApplication:))
         }
     ) {
@@ -68,6 +69,15 @@ public final class WorkspaceForegroundAppMonitor: ForegroundAppProviding {
                 .map(ApplicationIdentity.init(runningApplication:))
             onDeactivate(app)
         }
+
+        let provider = self.frontmostProvider
+        spaceChangeObserver = notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            onActivate(provider())
+        }
     }
 
     public func stopObserving() {
@@ -78,6 +88,10 @@ public final class WorkspaceForegroundAppMonitor: ForegroundAppProviding {
         if let observer = deactivateObserver {
             notificationCenter.removeObserver(observer)
             deactivateObserver = nil
+        }
+        if let observer = spaceChangeObserver {
+            notificationCenter.removeObserver(observer)
+            spaceChangeObserver = nil
         }
     }
 }

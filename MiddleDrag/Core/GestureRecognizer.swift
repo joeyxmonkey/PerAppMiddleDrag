@@ -48,9 +48,12 @@ class GestureRecognizer {
         _ touches: UnsafeMutableRawPointer, count: Int, timestamp: Double,
         modifierFlags: CGEventFlags
     ) {
-        // Drop duplicate or out-of-order frames so timestamps remain strictly monotonic
+        // Drop duplicate or briefly out-of-order frames (within 1s) so timestamps remain monotonic,
+        // while recovering cleanly if the trackpad timestamp clock resets after sleep/wake or reconnect.
         if timestamp > 0 && lastProcessedTimestamp > 0 && timestamp <= lastProcessedTimestamp {
-            return
+            if lastProcessedTimestamp - timestamp < 1.0 {
+                return
+            }
         }
         if timestamp > 0 {
             lastProcessedTimestamp = timestamp

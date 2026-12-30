@@ -80,18 +80,37 @@ public final class MultitouchManager: @unchecked Sendable {
     /// Whether the CGEventTap is currently enabled
     internal private(set) var isEventTapEnabled = false
 
-    /// Phase-balanced suppression flags for DockControl (30) and swipe Gesture (29) streams.
+    /// Strict phase-balanced state machine for macOS system gesture streams
+    /// (`kCGEventDockControl` type 30 and swipe subtypes of `kCGEventGesture` type 29).
+    ///
+    /// INVARIANT (prevents permanent macOS Dock / Space-switch soft-locks):
+    /// - We may ONLY enter `.suppressing` at the start of a stream (`mayBegin` or `began`).
+    /// - Once Dock/macOS has seen `mayBegin` or `began` (or if we observe `changed`/`ended`
+    ///   while `.idle`, e.g., when switching Spaces into an allowed app mid-swipe), we enter
+    ///   `.passingThrough` and MUST deliver every remaining event through `ended`/`cancelled`.
+    /// - We NEVER suppress `changed`, `ended`, or `cancelled` unless we suppressed the start.
+    private enum SystemGestureStreamState {
+        case idle
+        case suppressing(lastPhase: Int64)
+        case passingThrough(lastPhase: Int64)
+    }
+
     /// Accessed exclusively on the main run loop inside processEvent / resetActiveGestureState.
-    private var isSuppressingDockGesture = false
-    private var isSuppressingSwipeGesture = false
+    private var dockGestureState: SystemGestureStreamState = .idle
+    private var swipeGestureState: SystemGestureStreamState = .idle
     private var isSuppressingScrollMomentum = false
+    private var suppressedLeftMouseDown = false
+    private var suppressedRightMouseDown = false
+    private var suppressedOtherMouseDown = false
     private static let gestureEventTypeRaw: UInt32 = 29       // kCGEventGesture
     private static let dockControlEventTypeRaw: UInt32 = 30   // kCGEventDockControl
     private static let gestureHIDTypeField = CGEventField(rawValue: 110)!
     private static let gesturePhaseField = CGEventField(rawValue: 132)!
     private static let gesturePhaseBegan: Int64 = 1
+    private static let gesturePhaseChanged: Int64 = 2
     private static let gesturePhaseEnded: Int64 = 4
     private static let gesturePhaseCancelled: Int64 = 8
+    private static let gesturePhaseMayBegin: Int64 = 128
 
     /// Whether currently in a three-finger gesture (used for event suppression)
     private(set) var isInThreeFingerGesture = false
@@ -730,9 +749,12 @@ public final class MultitouchManager: @unchecked Sendable {
         gestureEndTime = 0
         lastForceClickTime = 0
         shouldPassThroughCurrentGesture = false
-        isSuppressingDockGesture = false
-        isSuppressingSwipeGesture = false
+        dockGestureState = .idle
+        swipeGestureState = .idle
         isSuppressingScrollMomentum = false
+        suppressedLeftMouseDown = false
+        suppressedRightMouseDown = false
+        suppressedOtherMouseDown = false
     }
 
     private func postForegroundAppChanged() {
@@ -954,8 +976,14 @@ public final class MultitouchManager: @unchecked Sendable {
         type: CGEventType
     ) -> Unmanaged<CGEvent>? {
 
-        // Re-enable tap if it was disabled by timeout/user input, ONLY while active
+        // Re-enable tap if it was disabled by timeout/user input, ONLY while active.
+        // Reset stream states to .idle so any in-flight Dock gesture cleanly passes through.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            dockGestureState = .idle
+            swipeGestureState = .idle
+            suppressedLeftMouseDown = false
+            suppressedRightMouseDown = false
+            suppressedOtherMouseDown = false
             if isGesturePipelineActive, let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
@@ -964,29 +992,28 @@ public final class MultitouchManager: @unchecked Sendable {
 
         // Outside permitted applications (or when disabled), leave all events completely untouched
         guard isGesturePipelineActive else {
-            isSuppressingDockGesture = false
-            isSuppressingSwipeGesture = false
+            dockGestureState = .idle
+            swipeGestureState = .idle
             isSuppressingScrollMomentum = false
+            suppressedLeftMouseDown = false
+            suppressedRightMouseDown = false
+            suppressedOtherMouseDown = false
             return unsafe Unmanaged.passUnretained(event)
         }
 
         // Suppress system 3-finger Mission Control / App Exposé / Spaces gestures ONLY inside
-        // permitted apps, using phase-balanced tracking so Dock never gets stuck mid-gesture.
+        // permitted apps, using strict phase-balanced state tracking so Dock can NEVER receive
+        // `began` without its matching `ended`/`cancelled` (which would soft-lock macOS Dock).
         if type.rawValue == Self.dockControlEventTypeRaw {
             let phase = event.getIntegerValueField(Self.gesturePhaseField)
-            let isEnding = (phase == Self.gesturePhaseEnded || phase == Self.gesturePhaseCancelled)
-            let isThreeFinger = currentFingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
-
-            if isSuppressingDockGesture {
-                if isEnding { isSuppressingDockGesture = false }
-                return nil
-            }
-
-            if isThreeFinger && currentFingerCount < 4 {
-                if !isEnding {
-                    isSuppressingDockGesture = true
-                    Log.info("Suppressing 3-finger Dock gesture (phase=\(phase)) inside allowed app", category: .gesture)
-                }
+            let fingerCount = currentFingerCount
+            let isThreeFinger = fingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
+            if shouldSuppressSystemGestureEvent(
+                phase: phase,
+                isThreeFinger: isThreeFinger,
+                fingerCount: fingerCount,
+                state: &dockGestureState
+            ) {
                 return nil
             }
             return unsafe Unmanaged.passUnretained(event)
@@ -994,22 +1021,20 @@ public final class MultitouchManager: @unchecked Sendable {
 
         if type.rawValue == Self.gestureEventTypeRaw {
             let hidType = event.getIntegerValueField(Self.gestureHIDTypeField)
-            let phase = event.getIntegerValueField(Self.gesturePhaseField)
-            let isEnding = (phase == Self.gesturePhaseEnded || phase == Self.gesturePhaseCancelled)
             // Only target swipe / Dock-control gesture subtypes (leave magnify/rotate/smart-zoom alone)
             let isSwipeOrDockSubtype = (hidType == 29 || hidType == 30 || hidType == 31)
-
-            if isSuppressingSwipeGesture && isSwipeOrDockSubtype {
-                if isEnding { isSuppressingSwipeGesture = false }
-                return nil
-            }
-
-            let isThreeFinger = currentFingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
-            if isSwipeOrDockSubtype && isThreeFinger && currentFingerCount < 4 {
-                if !isEnding {
-                    isSuppressingSwipeGesture = true
+            if isSwipeOrDockSubtype {
+                let phase = event.getIntegerValueField(Self.gesturePhaseField)
+                let fingerCount = currentFingerCount
+                let isThreeFinger = fingerCount == 3 || isInThreeFingerGesture || isActivelyDragging
+                if shouldSuppressSystemGestureEvent(
+                    phase: phase,
+                    isThreeFinger: isThreeFinger,
+                    fingerCount: fingerCount,
+                    state: &swipeGestureState
+                ) {
+                    return nil
                 }
-                return nil
             }
             return unsafe Unmanaged.passUnretained(event)
         }
@@ -1107,31 +1132,141 @@ public final class MultitouchManager: @unchecked Sendable {
         // Also skip if we're passing through to system (e.g., title bar drag)
         let hasThreeOrMoreFingers = currentFingerCount >= 3
         if hasThreeOrMoreFingers && isLeftButton && !isOurEvent && !isActivelyDragging && !shouldPassThroughCurrentGesture {
-            // Check event type - we want to handle both down and up
-            if type == .leftMouseDown || type == .leftMouseUp {
-                // Perform middle click instead
-                if type == .leftMouseDown {
-                    lastForceClickTime = CACurrentMediaTime()
-                    mouseGenerator.performClick()
-                }
-                // Suppress the original left click
+            if type == .leftMouseDown {
+                lastForceClickTime = CACurrentMediaTime()
+                mouseGenerator.performClick()
+                suppressedLeftMouseDown = true
+                return nil
+            }
+            if type == .leftMouseUp && suppressedLeftMouseDown {
+                suppressedLeftMouseDown = false
                 return nil
             }
         }
 
         // Suppress ALL non-MiddleDrag mouse events (including hardware-generated otherMouseDragged
-        // that macOS emits from trackpad movement while our synthetic middle button is held down!).
+        // that macOS emits from trackpad movement while our synthetic middle button is held down!),
+        // EXCEPT never swallow a mouseUp whose matching mouseDown passed through (prevents stuck clicks).
         // Our own synthetic middle events already passed through above via `if isMiddleButton && isOurEvent`.
         let shouldSuppress = gestureActive || (timeSinceGestureEnd < 0.15 && lastGestureWasActive)
 
-        if shouldSuppress && !isOurEvent {
-            return nil  // Suppress the event
+        if !isOurEvent {
+            switch type {
+            case .leftMouseUp:
+                if suppressedLeftMouseDown {
+                    suppressedLeftMouseDown = false
+                    return nil
+                }
+                return unsafe Unmanaged.passUnretained(event)
+            case .rightMouseUp:
+                if suppressedRightMouseDown {
+                    suppressedRightMouseDown = false
+                    return nil
+                }
+                return unsafe Unmanaged.passUnretained(event)
+            case .otherMouseUp:
+                if suppressedOtherMouseDown {
+                    suppressedOtherMouseDown = false
+                    return nil
+                }
+                return unsafe Unmanaged.passUnretained(event)
+            case .leftMouseDown:
+                if shouldSuppress {
+                    suppressedLeftMouseDown = true
+                    return nil
+                }
+            case .rightMouseDown:
+                if shouldSuppress {
+                    suppressedRightMouseDown = true
+                    return nil
+                }
+            case .otherMouseDown:
+                if shouldSuppress {
+                    suppressedOtherMouseDown = true
+                    return nil
+                }
+            default:
+                if shouldSuppress {
+                    return nil
+                }
+            }
         }
 
         return unsafe Unmanaged.passUnretained(event)
     }
 
     // MARK: - Private Methods
+
+    /// Strict phase-balanced gate for `kCGEventDockControl` (30) and swipe `kCGEventGesture` (29).
+    /// Guarantees we NEVER swallow `changed`/`ended`/`cancelled` unless we suppressed the stream's start.
+    private func shouldSuppressSystemGestureEvent(
+        phase: Int64,
+        isThreeFinger: Bool,
+        fingerCount: Int,
+        state: inout SystemGestureStreamState
+    ) -> Bool {
+        let isStart = (phase == Self.gesturePhaseBegan || phase == Self.gesturePhaseMayBegin)
+        let isEnd = (phase == Self.gesturePhaseEnded || phase == Self.gesturePhaseCancelled)
+
+        switch state {
+        case .suppressing(let lastPhase):
+            if isEnd {
+                state = .idle
+                return true
+            }
+            if phase == Self.gesturePhaseMayBegin
+                || (phase == Self.gesturePhaseBegan && lastPhase != Self.gesturePhaseMayBegin)
+            {
+                state = .idle
+                return shouldSuppressSystemGestureEvent(
+                    phase: phase,
+                    isThreeFinger: isThreeFinger,
+                    fingerCount: fingerCount,
+                    state: &state
+                )
+            }
+            state = .suppressing(lastPhase: phase)
+            return true
+
+        case .passingThrough(let lastPhase):
+            if isEnd {
+                state = .idle
+                return false
+            }
+            if phase == Self.gesturePhaseMayBegin
+                || (phase == Self.gesturePhaseBegan && lastPhase != Self.gesturePhaseMayBegin)
+            {
+                state = .idle
+                return shouldSuppressSystemGestureEvent(
+                    phase: phase,
+                    isThreeFinger: isThreeFinger,
+                    fingerCount: fingerCount,
+                    state: &state
+                )
+            }
+            state = .passingThrough(lastPhase: phase)
+            return false
+
+        case .idle:
+            // Never start suppressing mid-gesture (changed/ended/cancelled/none)
+            if isEnd {
+                return false
+            }
+            if !isStart {
+                if phase == Self.gesturePhaseChanged {
+                    state = .passingThrough(lastPhase: phase)
+                }
+                return false
+            }
+            if isThreeFinger && fingerCount < 4 {
+                state = .suppressing(lastPhase: phase)
+                return true
+            } else {
+                state = .passingThrough(lastPhase: phase)
+                return false
+            }
+        }
+    }
 
     private func applyConfiguration() {
         gestureRecognizer.configuration = configuration

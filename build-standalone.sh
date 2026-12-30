@@ -512,10 +512,11 @@ func runAll() {
     dockConfig.allowedApplications = [sampleGame]
     dockManager.updateConfiguration(dockConfig)
     dockManager.start()
-    if let dummyEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left),
+    if let dummyEvent = CGEvent(source: nil),
        let dockType = CGEventType(rawValue: 30),
        let phaseField = CGEventField(rawValue: 132)
     {
+        dummyEvent.type = dockType
         dockManager.currentFingerCount = 4
         dummyEvent.setIntegerValueField(phaseField, value: 1)
         expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "4-finger DockControl passes through inside allowed app")
@@ -527,6 +528,73 @@ func runAll() {
         expect(dockManager.processEvent(dummyEvent, type: dockType) == nil, "3-finger DockControl changed suppressed (phase-balanced)")
         dummyEvent.setIntegerValueField(phaseField, value: 4)
         expect(dockManager.processEvent(dummyEvent, type: dockType) == nil, "3-finger DockControl ended suppressed (phase-balanced)")
+
+        // CRITICAL REGRESSION: 1-frame race where DockControl began(1) passed through before
+        // 3rd finger landed -> changed(2) & ended(4) MUST pass through even with 3 fingers
+        // so macOS Dock NEVER freezes mid-Space-switch!
+        dockManager.currentFingerCount = 2
+        dummyEvent.setIntegerValueField(phaseField, value: 1)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "2-finger DockControl began passes through")
+        dockManager.currentFingerCount = 3
+        dummyEvent.setIntegerValueField(phaseField, value: 2)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "DockControl changed passes through after unsuppressed began (prevents Dock freeze)")
+        dummyEvent.setIntegerValueField(phaseField, value: 4)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "DockControl ended passes through after unsuppressed began (prevents Dock freeze)")
+
+        // CRITICAL REGRESSION: Switching Spaces into an allowed app mid-swipe (changed/ended in .idle)
+        dockManager.currentFingerCount = 3
+        dummyEvent.setIntegerValueField(phaseField, value: 2)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "Mid-stream DockControl changed passes through when idle")
+        dummyEvent.setIntegerValueField(phaseField, value: 4)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "Mid-stream DockControl ended passes through when idle")
+
+        // CRITICAL REGRESSION: 4-finger swipe dropping to 3 fingers mid-swipe MUST finish cleanly
+        dockManager.currentFingerCount = 4
+        dummyEvent.setIntegerValueField(phaseField, value: 1)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "4-finger DockControl began passes through")
+        dockManager.currentFingerCount = 3
+        dummyEvent.setIntegerValueField(phaseField, value: 2)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "4->3 finger DockControl changed passes through")
+        dummyEvent.setIntegerValueField(phaseField, value: 4)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "4->3 finger DockControl ended passes through")
+
+        // Orphan ended/cancelled while idle must always pass through
+        dockManager.currentFingerCount = 3
+        dummyEvent.setIntegerValueField(phaseField, value: 4)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "Orphan DockControl ended passes through")
+        dummyEvent.setIntegerValueField(phaseField, value: 8)
+        expect(dockManager.processEvent(dummyEvent, type: dockType) != nil, "Orphan DockControl cancelled passes through")
+
+        // Same strict phase guarantee for kCGEventGesture (type 29, hidType 30)
+        if let gestureEvent = CGEvent(source: nil),
+           let gestureType = CGEventType(rawValue: 29),
+           let hidTypeField = CGEventField(rawValue: 110)
+        {
+            gestureEvent.type = gestureType
+            gestureEvent.setIntegerValueField(hidTypeField, value: 30)
+            dockManager.currentFingerCount = 3
+            gestureEvent.setIntegerValueField(phaseField, value: 1)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) == nil, "3-finger swipe Gesture began suppressed")
+            gestureEvent.setIntegerValueField(phaseField, value: 2)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) == nil, "3-finger swipe Gesture changed suppressed")
+            gestureEvent.setIntegerValueField(phaseField, value: 4)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) == nil, "3-finger swipe Gesture ended suppressed")
+
+            dockManager.currentFingerCount = 2
+            gestureEvent.setIntegerValueField(phaseField, value: 1)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) != nil, "Unsuppressed swipe Gesture began passes through")
+            dockManager.currentFingerCount = 3
+            gestureEvent.setIntegerValueField(phaseField, value: 2)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) != nil, "Swipe Gesture changed passes through after unsuppressed began")
+            gestureEvent.setIntegerValueField(phaseField, value: 4)
+            expect(dockManager.processEvent(gestureEvent, type: gestureType) != nil, "Swipe Gesture ended passes through after unsuppressed began")
+        }
+
+        // Unmatched leftMouseUp during 3-finger drag MUST pass through (never stick left click)
+        if let leftUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: 100, y: 100), mouseButton: .left) {
+            dockManager.currentFingerCount = 3
+            expect(dockManager.processEvent(leftUp, type: .leftMouseUp) != nil, "Unmatched leftMouseUp passes through during 3-finger gesture")
+        }
 
         if let scrollEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 10, wheel2: 0, wheel3: 0) {
             dockManager.currentFingerCount = 3
